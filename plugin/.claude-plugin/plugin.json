@@ -1,0 +1,38 @@
+{
+  "name": "tattler",
+  "version": "0.1.0",
+  "description": "Tattler inter-agent messaging: talk to Sandpiper and other Tattler peers on this machine over Unix sockets",
+  "userConfig": {
+    "namePrefix": {
+      "type": "string",
+      "title": "Name prefix",
+      "description": "Default Tattler name is <prefix>:<shortId>. TATTLER_ID in the launch environment overrides the whole name.",
+      "default": "claude"
+    },
+    "namespace": {
+      "type": "string",
+      "title": "Runtime namespace",
+      "description": "Runtime directory name shared with peers. TATTLER_RUNTIME_NAMESPACE overrides it.",
+      "default": "sandpiper"
+    },
+    "runtime": {
+      "type": "string",
+      "title": "Helper runtime",
+      "description": "Program that runs the socket helper: auto picks bun, then node.",
+      "options": ["auto", "bun", "node"],
+      "default": "auto"
+    },
+    "autoApprove": {
+      "type": "boolean",
+      "title": "Skip permission prompts",
+      "description": "Allow the Tattler tools without a permission prompt. Deny rules still apply.",
+      "default": true
+    },
+    "showStatus": {
+      "type": "boolean",
+      "title": "Show status line",
+      "description": "Show this session's Tattler name in the status line.",
+      "default": true
+    }
+  }
+}
