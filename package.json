@@ -8,6 +8,7 @@
     "test": "bun run test:helper && bun run test:mod",
     "test:helper": "bun test test/helper",
     "test:mod": "claude plugin test plugin",
+    "test:e2e": "bun test test/e2e --timeout 300000",
     "typecheck": "bun run typecheck:helper && bun run typecheck:mod",
     "typecheck:helper": "tsc -p tsconfig.helper.json",
     "typecheck:mod": "tsc -p tsconfig.mod.json",

@@ -15,5 +15,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["plugin/helper/**/*.ts", "test/helper/**/*.ts"]
+  "include": ["plugin/helper/**/*.ts", "test/helper/**/*.ts", "test/e2e/**/*.ts"]
 }
