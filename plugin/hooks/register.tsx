@@ -12,8 +12,10 @@ import {
   listPeersTool,
   receiveTool,
   sendPeerMessageTool,
+  settlePromptBatch,
   startMainTurn,
   startSession,
+  takeBatchForPrompt,
   tattlerCommand,
 } from './tattler'
 import { summarizeBatch } from './text'
@@ -47,11 +49,9 @@ export const register: Register = (on, options) => {
   })
 
   // -------------------------------------------------------------------------
-  // Turns
+  // Turns and prompts
   // -------------------------------------------------------------------------
 
-  // The turn waits for this hook, so a note appended here is in before the
-  // turn's first model request.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       await startMainTurn($, state, e.turnId)
@@ -65,9 +65,29 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const answered = await next(e)
     if (e.agentId === undefined) {
-      endMainTurn($, state, e.turnId, e.reason)
+      await endMainTurn($, state, e.turnId, e.reason)
     }
     return answered
+  })
+
+  // A prompt that starts a turn carries the messages still pending, as context
+  // the model reads and the person does not see. This is the only way into a
+  // turn's first request. A turn that starts another way (a command, say) gets
+  // them as a note instead: see `startMainTurn`.
+  on('prompt.submit', async ($, e, next) => {
+    const isOwn = e.origin.kind === 'plugin' && e.origin.name === $.plugin.name
+    const batch = e.command === undefined && e.turnId === undefined && !isOwn ? takeBatchForPrompt(state) : undefined
+    if (!batch) {
+      return next(e)
+    }
+    try {
+      const entered = await next({ ...e, context: [...(e.context ?? []), batch.text] })
+      settlePromptBatch($, state, batch, entered)
+      return entered
+    } catch (error) {
+      settlePromptBatch($, state, batch, { drop: String(error) })
+      throw error
+    }
   })
 
   // -------------------------------------------------------------------------

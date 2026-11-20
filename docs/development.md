@@ -26,8 +26,8 @@ This runs the steps below in order.
 | --- | --- |
 | `bun run typecheck` | The helper and its specs (`tsconfig.helper.json`), then the mod (`tsconfig.mod.json`). |
 | `bun run validate` | `claude plugin validate plugin`: the manifest and what the engine reads from the mod's source. |
-| `bun run test:helper` | The helper, under Bun and Node, with real sockets in a private directory. Includes interop specs that load the Sandpiper sources. |
-| `bun run test:mod` | `claude plugin test plugin`: the mod inside the real engine, with the helper, store, clock and conversation replaced by stand-ins. |
+| `bun run test:helper` | The helper, under Bun and Node, with real sockets in a private directory. Includes interop specs that load the Sandpiper sources and run Sandpiper's own extension beside the helper. Takes about 90 seconds: some specs wait for real timeouts. |
+| `bun run test:mod` | `claude plugin test plugin`: the mod inside the real engine, with the helper, store, clock and conversation replaced by stand-ins. Takes about three minutes. |
 
 The interop specs need a `sandpiper-ai` checkout with its dependencies installed. They look in `~/git/sandpiper-ai`. Set `SANDPIPER_AI_DIR` to use another path. Without it they are skipped.
 
@@ -56,7 +56,7 @@ This starts a Claude Code session in the machine's real Tattler directory, has i
 | `plugin/hooks/tattler.ts` | The mod's state and behavior. |
 | `plugin/hooks/inbox.ts` | The pending inbox and the batch format. |
 | `plugin/hooks/helper.ts` | How the mod starts the helper and reads its output. |
-| `plugin/hooks/text.ts` | Tool specs and every text the model or the person reads. |
+| `plugin/hooks/text.ts` | Tool specs and the texts the model or the person reads. |
 | `plugin/hooks/tattler.test.ts` | The mod's tests. |
 | `test/helper/` | The helper's specs. |
 | `test/e2e/` | End-to-end specs and the live interop script. |

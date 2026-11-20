@@ -43,7 +43,7 @@ A message from a peer reaches the model in one of three ways:
 
 - The session is idle: the message starts a turn.
 - The session is busy: the model gets a cue. It can call `tattler_receive`, or keep working and get the message after the turn.
-- Messages are still pending when you send a prompt: they ride along with it.
+- You interrupted the last turn: the message waits, and your next prompt carries it.
 
 You see who sent a message, not its text. The model is told that you cannot see it, so it reports what matters.
 
@@ -53,7 +53,7 @@ To pick the session's name at launch:
 TATTLER_ID=reviewer claude
 ```
 
-To rename a running session, run `/tattler name <new-name>`.
+To rename a running session, run `/tattler name <new-name>`. A name that another live peer holds is left with that peer.
 
 ## Documentation
 

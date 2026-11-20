@@ -154,25 +154,32 @@ for (const runtime of RUNTIMES) {
       expect(String(listed.text)).toContain('- claude:11111111         [shortId: 11111111]');
     }, 60_000);
 
-    test('the helper puts its identity file back after a Sandpiper session with the same name exits', async () => {
+    test('when a Sandpiper session takes its name, the helper steps back to a name of its own', async () => {
       const { base, dir } = runtimeBase();
       const helper = await startListener({ runtime, runtimeDir: dir, sessionId: HELPER_SESSION, name: 'reviewer' });
       // Sandpiper takes the name: it replaces the identity file with its own.
       const piper = await startSandpiper(base, PIPER_SESSION, 'reviewer');
       expect(JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId).toBe('01a1f61d');
-      // While that session lives, the helper leaves the name with it.
-      await sleep(2_500);
+
+      // The helper notices and exits, so that the plugin starts it again.
+      await waitFor(() => helper.child.exitCode !== null, 6_000, 'the helper to exit');
+      expect(helper.child.exitCode).toBe(1);
+      expect(helper.stderr.join('')).toContain('another live peer took the name "reviewer"');
+      // It left the name's file alone: it belongs to the Sandpiper session now.
       expect(JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId).toBe('01a1f61d');
 
-      // Its exit cleanup removes the file; the helper writes its own again.
+      // The next helper of the session, as the plugin starts it, has a name of its own.
+      const next = await startListener({ runtime, runtimeDir: dir, sessionId: HELPER_SESSION, name: 'reviewer' });
+      expect(next.ready.identity.name).toBe('claude:11111111');
+      const listed = await piper.ask({ do: 'list' }, 'listed');
+      expect(String(listed.text)).toContain('- claude:11111111         [shortId: 11111111]');
+
+      // The Sandpiper session's exit removes its file. Nothing of the helper's is touched.
       await piper.end('exit');
-      await waitFor(
-        () => existsSync(join(dir, 'reviewer.id')) && JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId === '11111111',
-        10_000,
-        'the helper to restore its identity file',
-      );
+      await sleep(1_500);
+      expect(existsSync(next.ready.idFile)).toBe(true);
       const peers = (await runCli(runtime, ['list', `--runtime-dir=${dir}`])).json.peers;
-      expect(peers).toEqual([{ name: 'reviewer', shortId: '11111111', socketPath: helper.ready.identity.socketPath }]);
+      expect(peers).toEqual([{ name: 'claude:11111111', shortId: '11111111', socketPath: next.ready.identity.socketPath }]);
     }, 60_000);
   });
 }

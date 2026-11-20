@@ -2,7 +2,7 @@
 // and Tattler peers run by the helper. Run with `bun run test:e2e`.
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   type ClaudeSession,
@@ -14,6 +14,7 @@ import {
   startPeer,
   tattlerDir,
   tempRuntimeBase,
+  tempWorkDir,
   waitFor,
   waitForSessionPeer,
 } from './support.ts';
@@ -48,6 +49,48 @@ function batchNotes(session: ClaudeSession): string[] {
     .filter((attachment) => attachment?.type === 'plugin_note' && attachment.plugin === 'tattler')
     .map((attachment) => attachment?.content?.[0] ?? '')
     .filter((text) => text.startsWith('<tattler_inbox'));
+}
+
+/** The prompts the mod submitted to start a turn. */
+function wakePrompts(session: ClaudeSession): string[] {
+  return session
+    .transcript()
+    .filter((row) => row.type === 'user')
+    .map((row) => JSON.stringify((row.message as { content?: unknown } | undefined)?.content ?? ''))
+    .filter((text) => text.includes('The tattler plugin sent a message:'));
+}
+
+/**
+ * Leaves a session that was killed while one message, with the text PAPAYA-9,
+ * was pending. `commands` are slash commands of the session's project: name to prompt.
+ */
+async function killedWithPending(
+  commands: Record<string, string> = {},
+): Promise<{ base: string; first: ClaudeSession; name: string }> {
+  const base = tempRuntimeBase();
+  const workDir = tempWorkDir();
+  mkdirSync(join(workDir, '.claude/commands'), { recursive: true });
+  for (const [command, prompt] of Object.entries(commands)) {
+    writeFileSync(join(workDir, '.claude/commands', `${command}.md`), prompt);
+  }
+  const peer = await startPeer(base, 'peer-f');
+  const first = startClaudeSession({ runtimeBase: base, allowedTools: ['Bash(sleep *)'], workDir });
+  await ready(first);
+  const me = await waitForSessionPeer(base, ['peer-f']);
+
+  first.send('Use the Bash tool to run exactly `sleep 60`, then reply with the single word done.');
+  await waitFor(() => first.toolUses().some((use) => use.name === 'Bash'), 60_000, 'the Bash call');
+  await sleep(1_000);
+  await peerSend(base, peer, me.name, 'Stored note PAPAYA-9 for later.');
+  await waitFor(
+    () => first.modLog().some((line) => line.includes(`$.store.set`) && line.includes(`inbox:${first.sessionId}`)),
+    20_000,
+    'the pending inbox to be stored',
+  );
+  await first.kill('SIGKILL');
+  // The orphaned helper notices and removes its files.
+  await waitFor(async () => !(await listPeersIn(base)).some((p) => p.name === me.name), 20_000, 'the old peer to go');
+  return { base, first, name: me.name };
 }
 
 async function ready(session: ClaudeSession): Promise<void> {
@@ -327,36 +370,112 @@ describe('a Claude Code session with the Tattler mod', () => {
   );
 
   test(
-    'identity and pending messages survive a killed session and its resume',
+    'after an interrupt a message waits, and the next prompt carries it',
     async () => {
       const base = tempRuntimeBase();
-      const peer = await startPeer(base, 'peer-f');
-      const first = startClaudeSession({ runtimeBase: base, allowedTools: ['Bash(sleep *)'] });
-      await ready(first);
-      const me = await waitForSessionPeer(base, ['peer-f']);
+      const peer = await startPeer(base, 'peer-i');
+      const session = startClaudeSession({ runtimeBase: base, allowedTools: ['Bash(sleep *)'] });
+      await ready(session);
+      const me = await waitForSessionPeer(base, ['peer-i']);
 
-      first.send('Use the Bash tool to run exactly `sleep 60`, then reply with the single word done.');
-      await waitFor(() => first.toolUses().some((use) => use.name === 'Bash'), 60_000, 'the Bash call');
-      await sleep(1_000);
-      await peerSend(base, peer, me.name, 'Stored note PAPAYA-9 for later.');
+      session.send('Use the Bash tool to run exactly `sleep 60`, then reply with the single word done.');
+      await waitFor(() => session.toolUses().some((use) => use.name === 'Bash'), 60_000, 'the Bash call');
+      await sleep(1_500);
+      session.interrupt();
+      await session.waitForResults(2, 30_000);
+
+      // The person is in control now: the message starts no turn.
+      await peerSend(base, peer, me.name, 'After the stop: code MANGO-4.');
       await waitFor(
-        () => first.modLog().some((line) => line.includes(`$.store.set`) && line.includes(`inbox:${first.sessionId}`)),
+        () => session.modLog().some((line) => line.includes('$.ui.toast') && line.includes('is waiting for your next prompt')),
         20_000,
-        'the pending inbox to be stored',
+        'the notice that the message waits',
       );
-      await first.kill('SIGKILL');
-      // The orphaned helper notices and removes its files.
-      await waitFor(async () => !(await listPeersIn(base)).some((p) => p.name === me.name), 20_000, 'the old peer to go');
+      await sleep(5_000);
+      expect(session.results()).toHaveLength(2);
+      expect(wakePrompts(session)).toEqual([]);
+      expect(deliveries(session, 'MANGO-4')).toBe(0);
 
-      const second = startClaudeSession({ runtimeBase: base, resume: first.sessionId });
+      session.send('Quote the text of every Tattler message you have been given, exactly. If there is none, say NONE.');
+      await session.waitForResults(3);
+      expect(session.assistantText()).toContain('MANGO-4');
+      expect(deliveries(session, 'MANGO-4')).toBe(1);
+
+      // The next message from a peer starts a turn again.
+      await peerSend(base, peer, me.name, 'Later: code GUAVA-2.');
+      await session.waitForResults(4);
+      expect(wakePrompts(session)).toHaveLength(1);
+      expect(deliveries(session, 'GUAVA-2')).toBe(1);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    'identity and pending messages survive a killed session and its resume',
+    async () => {
+      const { base, first, name } = await killedWithPending();
+
+      const second = startClaudeSession({ runtimeBase: base, resume: first.sessionId, workDir: first.workDir });
+      // The stored inbox is back before any turn.
+      await waitFor(() => second.modLog().some((line) => line.includes('1 pending')), 30_000, 'the stored inbox');
       second.send('Quote the text of every Tattler message you have been given, exactly. If there is none, say NONE.');
       await second.waitForResults(1);
+      // The first request of the resumed session carries the stored message, once.
       expect(second.assistantText()).toContain('PAPAYA-9');
+      expect(deliveries(second, 'PAPAYA-9')).toBe(1);
 
       const resumed = await waitForSessionPeer(base, ['peer-f']);
-      expect(resumed.name).toBe(me.name);
-      // Delivered with the first prompt, so nothing is pending now.
-      expect(second.modLog().some((line) => line.includes('1 pending'))).toBe(true);
+      expect(resumed.name).toBe(name);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    'a turn that a command starts takes pending messages as a note, and a short turn is followed by a prompt for it',
+    async () => {
+      const { base, first } = await killedWithPending({
+        ready: 'Reply with the single word ready. Call no tools.\n',
+      });
+
+      const second = startClaudeSession({ runtimeBase: base, resume: first.sessionId, workDir: first.workDir });
+      second.send('/ready');
+      await second.waitForResults(1);
+      // The command's turn answered in one request, which was built before the note.
+      expect(second.assistantText()).not.toContain('PAPAYA-9');
+
+      // The mod sees that no request carried the note and starts a turn for it.
+      await second.waitForResults(2);
+      expect(second.modLog().some((line) => line.includes('did not carry the note'))).toBe(true);
+      expect(wakePrompts(second)).toHaveLength(1);
+      expect(deliveries(second, 'PAPAYA-9')).toBe(1);
+      await sleep(3_000);
+      expect(second.results()).toHaveLength(2);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    'a longer turn that a command starts carries the note itself',
+    async () => {
+      const { base, first } = await killedWithPending({
+        work: 'Use the Bash tool to run exactly `sleep 2`. Then reply with the single word done.\n',
+      });
+
+      const second = startClaudeSession({
+        runtimeBase: base,
+        resume: first.sessionId,
+        workDir: first.workDir,
+        allowedTools: ['Bash(sleep *)'],
+      });
+      second.send('/work');
+      await second.waitForResults(1);
+      expect(second.toolUses().some((use) => use.name === 'Bash')).toBe(true);
+      // The note went out with the Bash result. No prompt of the mod's follows.
+      expect(deliveries(second, 'PAPAYA-9')).toBe(1);
+      await sleep(5_000);
+      expect(wakePrompts(second)).toEqual([]);
+      expect(second.results()).toHaveLength(1);
+      expect(second.modLog().some((line) => line.includes('did not carry the note'))).toBe(false);
     },
     TEST_TIMEOUT_MS,
   );

@@ -119,8 +119,8 @@ export interface TattlerState {
   isCueSent: boolean
   /** Batches handed to the engine as notes while idle, not yet carried by a turn. */
   readonly notedBatches: InboxBatch[]
-  /** Batches appended as a turn started. They are delivered once that turn ends. */
-  readonly ridingBatches: InboxBatch[]
+  /** Batches appended as a note when a turn started, each with its note's id, until that turn ends. */
+  readonly ridingBatches: Array<{ readonly batch: InboxBatch; readonly noteId: string }>
   /** Batches returned by tattler_receive, by tool call, until the result is known to have landed. */
   readonly receivedBatches: Map<string, InboxBatch>
   /** A prompt that starts a turn for the noted batches is on its way. */
@@ -276,18 +276,35 @@ function takeBatch(state: TattlerState): InboxBatch | undefined {
   return batch
 }
 
-/** Appends a batch as a note only the model reads. Resolves false when the engine or another plugin refuses it. */
-async function appendBatchNote($: EngineInterface, batch: InboxBatch): Promise<boolean> {
+/**
+ * Appends a batch as a note only the model reads. Resolves the note's id, or
+ * undefined when the engine or another plugin refuses it.
+ */
+async function appendBatchNote($: EngineInterface, batch: InboxBatch): Promise<string | undefined> {
   try {
     const stored = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: batch.text }] } })
     if (stored.deny === undefined) {
-      return true
+      return stored.uuid
     }
     debug($, `the batch note was refused (${stored.deny})`)
   } catch (error) {
     debug($, `the batch note was refused (${errorText(error)})`)
   }
-  return false
+  return undefined
+}
+
+/**
+ * True when a model request has carried the note. A note that still waits has
+ * nothing after it in the conversation. An answer that cannot be read counts
+ * as "not carried": the worst case is one extra prompt, never a lost message.
+ */
+async function wasNoteCarried($: EngineInterface, noteId: string): Promise<boolean> {
+  try {
+    const after = await $.session.messages({ after: noteId })
+    return Array.isArray(after) && after.length > 0
+  } catch {
+    return false
+  }
 }
 
 /** Starts a turn of the plugin's own. `onDropped` runs when the engine or a hook refuses the prompt. */
@@ -360,8 +377,8 @@ export function flushWhenIdle($: EngineInterface, state: TattlerState): void {
   if (!batch) {
     return
   }
-  void appendBatchNote($, batch).then((isNoted) => {
-    if (isNoted) {
+  void appendBatchNote($, batch).then((noteId) => {
+    if (noteId !== undefined) {
       state.notedBatches.push(batch)
       wakeForNotes($, state)
     } else {
@@ -411,17 +428,18 @@ export function onPeerMessage($: EngineInterface, state: TattlerState, message: 
 }
 
 /**
- * A turn of the main conversation starts. It carries every note appended
- * before it, and it takes the messages still pending as a note of its own.
- * The turn waits for this, so the note is in before the first model request.
+ * A turn of the main conversation starts. It carries every note that was
+ * appended while the session was idle.
+ *
+ * Messages still pending go in as a note of their own. The turn's first
+ * request is already built by now, so that note rides a later request of the
+ * turn, if there is one. `endMainTurn` checks.
  */
 export async function startMainTurn($: EngineInterface, state: TattlerState, turnId: string): Promise<void> {
   state.mainTurnId = turnId
   state.isStopped = false
   clearWakePending(state)
-  // Notes appended while idle ride this turn. A batch that rode an earlier
-  // turn has been read, whether or not that turn's end was heard.
-  for (const batch of [...state.notedBatches.splice(0), ...state.ridingBatches.splice(0)]) {
+  for (const batch of state.notedBatches.splice(0)) {
     deliverBatch($, state, batch)
   }
 
@@ -429,36 +447,77 @@ export async function startMainTurn($: EngineInterface, state: TattlerState, tur
   if (!batch) {
     return
   }
-  if (await appendBatchNote($, batch)) {
-    state.ridingBatches.push(batch)
-  } else {
+  const noteId = await appendBatchNote($, batch)
+  if (noteId === undefined) {
     releaseBatch($, state, batch, 'the note was refused')
+  } else {
+    state.ridingBatches.push({ batch, noteId })
   }
 }
 
 /** A turn of the main conversation ended. `reason` is the turn.complete reason. */
-export function endMainTurn($: EngineInterface, state: TattlerState, turnId: string, reason: string): void {
+export async function endMainTurn(
+  $: EngineInterface,
+  state: TattlerState,
+  turnId: string,
+  reason: string,
+): Promise<void> {
   if (state.mainTurnId !== undefined && state.mainTurnId !== turnId) {
     debug($, `turn ${turnId} ended while turn ${state.mainTurnId} is the running one`)
     return
   }
   state.mainTurnId = undefined
-  for (const batch of state.ridingBatches.splice(0)) {
-    deliverBatch($, state, batch)
-  }
+  // The person is in control after an interrupt: nothing below starts a turn.
+  state.isStopped = reason === 'aborted'
+
   // A tattler_receive answer that never landed (the call was interrupted) is not lost.
   for (const [toolUseId, batch] of [...state.receivedBatches]) {
     state.receivedBatches.delete(toolUseId)
     releaseBatch($, state, batch, 'its tattler_receive result did not land')
   }
-  if (reason === 'aborted') {
-    // The person is in control: wait for their next prompt.
-    state.isStopped = true
+  // A note appended as the turn started was read if a later request carried
+  // it. If the turn made no later request, the note still waits: it rides
+  // the next turn, like a note appended while idle.
+  for (const riding of state.ridingBatches.splice(0)) {
+    if (await wasNoteCarried($, riding.noteId)) {
+      deliverBatch($, state, riding.batch)
+    } else {
+      debug($, `turn ${turnId} did not carry the note of batch ${riding.batch.batchId}; it rides on the next turn`)
+      state.notedBatches.push(riding.batch)
+    }
+  }
+  if (state.mainTurnId !== undefined) {
+    // Another turn started while this one was being settled. It took the notes.
     return
   }
   flushWhenIdle($, state)
-  // A note that arrived too late for this turn still needs one.
   wakeForNotes($, state)
+}
+
+/**
+ * Takes the pending messages for a prompt that is about to start a turn, so
+ * that the turn's first request carries them. The caller settles the batch
+ * once it knows what entered. Returns undefined while a turn runs, or when
+ * nothing is pending.
+ */
+export function takeBatchForPrompt(state: TattlerState): InboxBatch | undefined {
+  return state.mainTurnId === undefined ? takeBatch(state) : undefined
+}
+
+/** `entered` is what the prompt's chain answered: a drop, or the context that reached the engine. */
+export function settlePromptBatch(
+  $: EngineInterface,
+  state: TattlerState,
+  batch: InboxBatch,
+  entered: { readonly drop?: string | undefined; readonly context?: readonly string[] | undefined },
+): void {
+  if (entered.drop !== undefined) {
+    releaseBatch($, state, batch, `the prompt it rode on did not enter (${entered.drop})`)
+  } else if (entered.context?.includes(batch.text) !== true) {
+    releaseBatch($, state, batch, 'the prompt entered without it')
+  } else {
+    deliverBatch($, state, batch)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -523,11 +582,19 @@ function onHelperReady(
 }
 
 /**
- * Reads what a start needs from the store and returns the name to listen
- * under, if one was chosen. A store that fails means an empty inbox and no
- * stored name.
+ * Reads what a start needs from the store: the session's inbox and the name
+ * to listen under, if one was chosen. A store that fails means an empty inbox
+ * and no stored name.
+ *
+ * Returns false when a newer start replaced this one while it waited. That
+ * start owns the state now, so this one must not touch it.
  */
-async function loadSession($: EngineInterface, state: TattlerState, sessionId: string): Promise<string | undefined> {
+async function loadSession(
+  $: EngineInterface,
+  state: TattlerState,
+  mine: number,
+  sessionId: string,
+): Promise<{ name: string | undefined } | false> {
   if (state.inboxSessionId !== sessionId) {
     let stored: unknown
     try {
@@ -535,13 +602,18 @@ async function loadSession($: EngineInterface, state: TattlerState, sessionId: s
     } catch (error) {
       debug($, `could not read the stored inbox: ${errorText(error)}`)
     }
-    state.inbox.restore(stored)
-    state.notedBatches.length = 0
-    state.ridingBatches.length = 0
-    state.receivedBatches.clear()
-    state.inboxSessionId = sessionId
-    state.isCueSent = false
-    updateStatus($, state)
+    if (mine !== state.generation) {
+      return false
+    }
+    if (state.inboxSessionId !== sessionId) {
+      state.inbox.restore(stored)
+      state.notedBatches.length = 0
+      state.ridingBatches.length = 0
+      state.receivedBatches.clear()
+      state.inboxSessionId = sessionId
+      state.isCueSent = false
+      updateStatus($, state)
+    }
   }
 
   let storedName: unknown
@@ -550,11 +622,14 @@ async function loadSession($: EngineInterface, state: TattlerState, sessionId: s
   } catch (error) {
     debug($, `could not read the stored name: ${errorText(error)}`)
   }
+  if (mine !== state.generation) {
+    return false
+  }
   if (typeof storedName === 'string' && storedName.trim() !== '') {
-    return storedName
+    return { name: storedName }
   }
   // A name chosen in the session that `/clear` ended moves to the new one.
-  return state.chosenName
+  return { name: state.chosenName }
 }
 
 async function runHelper($: EngineInterface, state: TattlerState, mine: number, sessionId: string): Promise<void> {
@@ -562,7 +637,11 @@ async function runHelper($: EngineInterface, state: TattlerState, mine: number, 
   let failure: string | undefined
   let lastStderrLine: string | undefined
   try {
-    const name = await loadSession($, state, sessionId)
+    const loaded = await loadSession($, state, mine, sessionId)
+    if (loaded === false) {
+      return
+    }
+    const { name } = loaded
     state.config ??= await resolveHelperConfig($, state.settings)
     if (mine !== state.generation) {
       return

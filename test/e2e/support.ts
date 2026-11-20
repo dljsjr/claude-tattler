@@ -38,11 +38,14 @@ export interface ToolUse {
 export interface ClaudeSession {
   readonly child: ChildProcess;
   readonly sessionId: string;
+  readonly workDir: string;
   readonly events: StreamEvent[];
   readonly debugLog: string;
   readonly stderr: string[];
   /** Sends a user prompt. */
   send(text: string): void;
+  /** Stops the running turn, as Esc does in the terminal. */
+  interrupt(): void;
   /** Completed turns so far. */
   results(): StreamEvent[];
   /** Waits until `count` turns have completed in total. */
@@ -69,6 +72,8 @@ export interface SessionOptions {
   readonly env?: Record<string, string>;
   readonly allowedTools?: readonly string[];
   readonly pluginOptions?: Record<string, unknown>;
+  /** The working directory. A resume must use the directory of the session it resumes. */
+  readonly workDir?: string;
 }
 
 export function tempRuntimeBase(): string {
@@ -91,9 +96,14 @@ function textOf(content: unknown): string {
     .join('');
 }
 
+/** A working directory for a session. The session that uses it removes it. */
+export function tempWorkDir(): string {
+  return realpathSync(mkdtempSync('/tmp/tt-e2e-work-'));
+}
+
 export function startClaudeSession(options: SessionOptions): ClaudeSession {
   const sessionId = options.resume ?? options.sessionId ?? crypto.randomUUID();
-  const workDir = realpathSync(mkdtempSync('/tmp/tt-e2e-work-'));
+  const workDir = options.workDir ?? tempWorkDir();
   // Claude Code keeps each working directory's transcripts in a folder named
   // after its path. Remove the one this session makes.
   const projectDir = join(homedir(), '.claude', 'projects', workDir.replace(/[^A-Za-z0-9]/g, '-'));
@@ -103,7 +113,7 @@ export function startClaudeSession(options: SessionOptions): ClaudeSession {
       rmSync(projectDir, { recursive: true, force: true });
     }
   });
-  const debugLog = join(workDir, 'debug.log');
+  const debugLog = join(workDir, `debug-${Date.now().toString(36)}.log`);
 
   const args = [
     '-p',
@@ -176,11 +186,16 @@ export function startClaudeSession(options: SessionOptions): ClaudeSession {
   return {
     child,
     sessionId,
+    workDir,
     events,
     debugLog,
     stderr,
     send(text: string): void {
       child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: text } })}\n`);
+    },
+    interrupt(): void {
+      const request = { type: 'control_request', request_id: `interrupt-${events.length}`, request: { subtype: 'interrupt' } };
+      child.stdin.write(`${JSON.stringify(request)}\n`);
     },
     results,
     async waitForResults(count: number, timeoutMs: number = TURN_TIMEOUT_MS): Promise<StreamEvent[]> {

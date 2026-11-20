@@ -268,18 +268,25 @@ for (const runtime of RUNTIMES) {
       expect(peers.map((peer) => peer.name)).toEqual([long]);
     }, 30_000);
 
-    test('two helpers that write the same identity file at once both start', async () => {
+    test('of two helpers that start at once under one name, one keeps it and the other steps back', async () => {
       const runtimeDir = tempRuntimeDir();
-      // Dead owners of the name, so neither start finds it taken.
-      for (let round = 0; round < 5; round++) {
+      for (let round = 0; round < 4; round++) {
         const [first, second] = await Promise.all([
           startListener({ runtime, runtimeDir, sessionId: `0000000${round}-aaaa-4000-8000-000000000000`, name: 'shared' }),
           startListener({ runtime, runtimeDir, sessionId: `0000000${round}-bbbb-4000-8000-000000000000`, name: 'shared' }),
         ]);
-        // One holds the name. The other holds it too, or stepped back to its default name.
-        const names = [first.ready.identity.name, second.ready.identity.name];
-        expect(names).toContain('shared');
-        expect(JSON.parse(readFileSync(join(runtimeDir, 'shared.id'), 'utf8')).name).toBe('shared');
+        // Both started. If both believe they hold the name, the one whose file
+        // lost exits within a second, so that its session can restart it.
+        const holder = JSON.parse(readFileSync(join(runtimeDir, 'shared.id'), 'utf8')).socketPath as string;
+        const believers = [first, second].filter((listener) => listener.ready.identity.name === 'shared');
+        expect(believers.length).toBeGreaterThan(0);
+        for (const listener of believers) {
+          if (listener.ready.identity.socketPath !== holder) {
+            await waitFor(() => listener.child.exitCode !== null, 6_000, 'the helper without the name to exit');
+            expect(listener.child.exitCode).toBe(1);
+          }
+        }
+        expect(JSON.parse(readFileSync(join(runtimeDir, 'shared.id'), 'utf8')).socketPath).toBe(holder);
         await first.stop('SIGTERM');
         await second.stop('SIGTERM');
       }

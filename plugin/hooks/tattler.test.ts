@@ -140,6 +140,8 @@ function world(on: On, options: WorldOptions = {}) {
     refuseWrites: undefined as string | undefined,
     /** What the engine decides about a tool call before the mod has its say. */
     verdict: 'ask' as 'allow' | 'ask' | 'deny',
+    /** Whether a note appended as a turn started was carried by a later request of that turn. */
+    isNoteCarried: true,
   }
   const store = memoryStore(on, options.store ?? {}, state)
   const session = mock.session(on)
@@ -156,6 +158,8 @@ function world(on: On, options: WorldOptions = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: state.sessionId }))
+  // The mod asks what follows a note: rows, once a request has carried it.
+  on('session.messages', () => ({ value: state.isNoteCarried ? [{ role: 'assistant' as const, text: 'ok', toolUses: [] }] : [] }))
   on('session.machine', () => ({
     value: {
       sysname: 'Darwin',
@@ -180,7 +184,8 @@ function world(on: On, options: WorldOptions = {}) {
       return { drop: state.dropPrompts }
     }
     prompts.push({ text: e.text, origin: e.origin.kind, context: e.context })
-    return { text: e.text, origin: e.origin }
+    // Core answers with the context that reached it.
+    return e.context === undefined ? { text: e.text, origin: e.origin } : { text: e.text, origin: e.origin, context: e.context }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -699,43 +704,128 @@ describe('delivery to a busy session', () => {
 })
 
 describe('delivery around interrupts and turn starts', () => {
-  test('after an interrupt nothing starts a turn; the next turn carries the messages as a note', async ($, on) => {
-    const w = world(on)
+  /** Leaves two messages pending in a session whose last turn was interrupted. */
+  async function interruptedWithPending($: TestEngine, w: World): Promise<string> {
     await start($, w)
     await $.turn.start({ text: 'work', turnId: 't1' })
     w.helper.message('m1', 'piper', 'held')
     await w.clock.settle()
-
     await $.turn.complete(turnDone('t1', 'aborted'))
     await w.clock.settle()
-    // A message that arrives now waits too, and the person is told why.
     w.helper.message('m2', 'robin', 'also held')
     await w.clock.settle()
+    return batchOf({ id: 'm1', from: 'piper', message: 'held' }, { id: 'm2', from: 'robin', message: 'also held' })
+  }
+
+  test('after an interrupt nothing starts a turn, and the person is told why', async ($, on) => {
+    const w = world(on)
+    await interruptedWithPending($, w)
     expect(w.prompts).toEqual([])
     expect(batches(w)).toEqual([])
     expect(w.toasts).toEqual(['1 Tattler message from robin is waiting for your next prompt'])
     expect(w.statuses.at(-1)).toBe('2 pending for claude:11111111')
     expect(w.store.get(`inbox:${SESSION}`)).toMatchObject({ items: [{ message: { id: 'm1' } }, { message: { id: 'm2' } }] })
+  })
 
-    // Any turn of the main conversation carries them, whatever started it.
-    await $.turn.start({ text: 'carry on', turnId: 't2' })
+  test("the person's next prompt carries the pending messages in its first request", async ($, on) => {
+    const w = world(on)
+    const batch = await interruptedWithPending($, w)
+
+    await $.prompt.submit(userPrompt('carry on'))
     await w.clock.settle()
-    expect(batches(w)).toEqual([
-      batchOf({ id: 'm1', from: 'piper', message: 'held' }, { id: 'm2', from: 'robin', message: 'also held' }),
-    ])
-    expect(w.prompts).toEqual([])
-    // The note is confirmed when its turn ends, and is delivered once.
+    expect(w.prompts).toEqual([{ text: 'carry on', origin: 'composer', context: [batch] }])
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
+
+    // Nothing is delivered a second time, and the session wakes for peers again.
+    await $.turn.start({ text: 'carry on', turnId: 't2' })
+    await $.turn.complete(turnDone('t2'))
+    await w.clock.settle()
+    expect(batches(w)).toEqual([])
+    expect(w.prompts).toHaveLength(1)
+    w.helper.message('m3', 'piper', 'awake')
+    await w.clock.settle()
+    expect(w.prompts).toHaveLength(2)
+  })
+
+  test('a prompt that is dropped gives the batch back', async ($, on) => {
+    const w = world(on)
+    const batch = await interruptedWithPending($, w)
+    w.state.dropPrompts = 'blocked by a hook'
+    await $.prompt.submit(userPrompt('blocked'))
+    await w.clock.settle()
     expect(w.store.has(`inbox:${SESSION}`)).toBe(true)
+
+    w.state.dropPrompts = undefined
+    await $.prompt.submit(userPrompt('allowed'))
+    await w.clock.settle()
+    expect(w.prompts).toEqual([{ text: 'allowed', origin: 'composer', context: [batch] }])
+  })
+
+  test('a prompt that enters without the context gives the batch back, and the turn takes it as a note', {
+    plugins: [
+      {
+        name: 'no-context',
+        tier: 'append',
+        register(on) {
+          on('prompt.submit', ($, e, next) => next({ text: e.text, wait: e.wait, origin: e.origin }))
+        },
+      },
+    ],
+  }, async ($, on) => {
+    const w = world(on)
+    const batch = await interruptedWithPending($, w)
+    await $.prompt.submit(userPrompt('stripped'))
+    await w.clock.settle()
+    expect(w.prompts).toEqual([{ text: 'stripped', origin: 'composer', context: undefined }])
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(true)
+
+    await $.turn.start({ text: 'stripped', turnId: 't2' })
+    await w.clock.settle()
+    expect(batches(w)).toEqual([batch])
+  })
+
+  test('a turn that starts without a prompt takes the pending messages as a note', async ($, on) => {
+    const w = world(on)
+    const batch = await interruptedWithPending($, w)
+
+    // A slash command does not carry them as context, but its turn does.
+    await $.prompt.submit({ ...userPrompt('/review'), command: { name: 'review', args: '' } })
+    await w.clock.settle()
+    expect(w.prompts.at(-1)).toMatchObject({ text: '/review', context: undefined })
+    await $.turn.start({ text: '', turnId: 't2' })
+    await w.clock.settle()
+    expect(batches(w)).toEqual([batch])
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(true)
+
+    // A later request of that turn carried the note: delivered, once, with no extra turn.
     await $.turn.complete(turnDone('t2'))
     await w.clock.settle()
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
     expect(batches(w)).toHaveLength(1)
-    expect(w.prompts).toEqual([])
+    expect(w.prompts.filter((prompt) => prompt.origin === 'plugin')).toEqual([])
+  })
 
-    // The session wakes for peers again.
-    w.helper.message('m3', 'piper', 'awake')
+  test('a note that its turn never carried gets a prompt when the turn ends', async ($, on) => {
+    const w = world(on)
+    const batch = await interruptedWithPending($, w)
+    w.state.isNoteCarried = false
+
+    await $.turn.start({ text: '', turnId: 't2' })
     await w.clock.settle()
-    expect(w.prompts).toHaveLength(1)
+    expect(batches(w)).toEqual([batch])
+    // The turn answered in one request, so the note still waits.
+    await $.turn.complete(turnDone('t2'))
+    await w.clock.settle()
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(true)
+    expect(w.prompts.filter((prompt) => prompt.origin === 'plugin').map((prompt) => prompt.text)).toEqual([
+      wakeOf(2, 'piper, robin'),
+    ])
+
+    // The turn that the prompt starts carries the waiting note. No second note is needed.
+    await $.turn.start({ text: 'wake', turnId: 't3' })
+    await w.clock.settle()
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
+    expect(batches(w)).toHaveLength(1)
   })
 
   test('a prompt typed during a turn does not move the pending messages', async ($, on) => {
@@ -745,8 +835,10 @@ describe('delivery around interrupts and turn starts', () => {
     w.helper.message('m1', 'piper', 'not yet')
     await w.clock.settle()
     await $.prompt.submit({ ...userPrompt('typed over the turn'), turnId: 't1' })
+    // Another plugin's prompt is queued behind the turn; it does not take them either.
+    await $.prompt.submit({ text: 'from another plugin', wait: false, origin: { kind: 'plugin', name: 'other' } })
     await w.clock.settle()
-    expect(w.prompts.at(-1)).toMatchObject({ text: 'typed over the turn', context: undefined })
+    expect(w.prompts.map((prompt) => prompt.context)).toEqual([undefined, undefined])
     expect(batches(w)).toEqual([])
     expect(await receive($, 'toolu_1')).toContain('not yet')
   })
@@ -783,15 +875,15 @@ describe('resume', () => {
     expect(w.statuses.at(-1)).toBe('2 pending for claude:11111111')
 
     await $.prompt.submit(userPrompt('I am back'))
-    await $.turn.start({ text: 'I am back', turnId: 't1' })
     await w.clock.settle()
-    expect(batches(w)).toEqual([
-      batchOf({ id: 'm1', from: 'piper', message: 'earlier' }, { id: 'm2', from: 'robin', message: 'later' }),
+    expect(w.prompts).toEqual([
+      {
+        text: 'I am back',
+        origin: 'composer',
+        context: [batchOf({ id: 'm1', from: 'piper', message: 'earlier' }, { id: 'm2', from: 'robin', message: 'later' })],
+      },
     ])
-    await $.turn.complete(turnDone('t1'))
-    await w.clock.settle()
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
-    expect(w.prompts.map((prompt) => prompt.origin)).toEqual(['composer'])
   })
 
   test('a malformed stored inbox is ignored', async ($, on) => {

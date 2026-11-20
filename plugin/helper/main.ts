@@ -390,10 +390,9 @@ async function runListen(args: string[]): Promise<number> {
 
   // From here on one watch does three things. It ends this process when the
   // session is gone. It ends it when the socket file is gone or replaced (a
-  // sweep by another session can remove the file of a peer that was suspended):
-  // the mod then starts a new helper, which binds again. And it keeps the
-  // identity file in place, which another session's exit can remove when two
-  // names share one file name.
+  // sweep by another session can remove the file of a peer that was suspended),
+  // or when another live peer took the name: the mod then starts a new helper.
+  // And it writes the identity file again when it is simply missing.
   clearInterval(startupWatch);
   let isRepairing = false;
   setInterval(() => {
@@ -415,12 +414,20 @@ async function runListen(args: string[]): Promise<number> {
     isRepairing = true;
     void (async () => {
       try {
-        // Leave the name to a live peer that holds it now.
-        if (!(await isNameTaken(runtimeDir, name, socketPath)) && !shuttingDown) {
-          pendingIdentityWrite = publishIdentity();
-          await pendingIdentityWrite;
-          logLine('the identity file was missing and has been written again');
+        if (shuttingDown) {
+          return;
         }
+        if (await isNameTaken(runtimeDir, name, socketPath)) {
+          // Another live peer holds the name now. This session cannot be
+          // reached under it, so start over: the next helper takes the
+          // default name and says why.
+          logLine(`another live peer took the name ${JSON.stringify(name)}; exiting so that the session gets a name of its own`);
+          void shutdown(EXIT_FAILURE);
+          return;
+        }
+        pendingIdentityWrite = publishIdentity();
+        await pendingIdentityWrite;
+        logLine('the identity file was missing and has been written again');
       } catch (err) {
         logLine(`could not restore the identity file: ${errorMessage(err)}`);
       } finally {
