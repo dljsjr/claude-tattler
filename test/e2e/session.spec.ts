@@ -271,7 +271,7 @@ describe('a Claude Code session with the Tattler mod', () => {
       const list = session.toolUses().find((use) => use.name === LIST);
       const listed = session.toolResults().find((toolResult) => toolResult.id === list?.id);
       expect(listed?.text).toBe(
-        `This session: ${me.name}         [shortId: ${me.shortId}]\nPeers:\n- peer-d         [shortId: ${
+        `This session: ${me.name} [shortId: ${me.shortId}]\nPeers:\n- peer-d         [shortId: ${
           (await listPeersIn(base)).find((peer) => peer.name === 'peer-d')?.shortId
         }]`,
       );
@@ -340,7 +340,7 @@ describe('a Claude Code session with the Tattler mod', () => {
       const list = session.toolUses().find((use) => use.name === LIST);
       await waitFor(() => session.toolResults().some((toolResult) => toolResult.id === list?.id), 30_000, 'its result');
       expect(session.toolResults().find((toolResult) => toolResult.id === list?.id)?.text).toStartWith(
-        `This session: code reviewer         [shortId: ${moved.shortId}]`,
+        `This session: code reviewer [shortId: ${moved.shortId}]`,
       );
     },
     TEST_TIMEOUT_MS,

@@ -16,6 +16,7 @@ import {
   runCli,
   sleep,
   socketPathIn,
+  startBareSocket,
   startListener,
   tempRuntimeDir,
   waitFor,
@@ -291,6 +292,27 @@ for (const runtime of RUNTIMES) {
         await second.stop('SIGTERM');
       }
     }, 60_000);
+
+    test('steps back when a peer that does not follow the name rule takes its name', async () => {
+      const runtimeDir = tempRuntimeDir();
+      const helper = await startListener({ runtime, runtimeDir, sessionId: '11111111-2222-3333-4444-555555555555', name: 'reviewer' });
+      // An older peer replaces the identity file with its own, as Sandpiper did before 2026-11-20.
+      const otherSocket = join(runtimeDir, '01a1f61d.sock');
+      await startBareSocket(otherSocket);
+      const theirs = { id: 'x', name: 'reviewer', shortId: '01a1f61d', socketPath: otherSocket, format: 'tattler.identity.v0' };
+      writeFileSync(helper.ready.idFile, `${JSON.stringify(theirs)}\n`);
+
+      // The helper exits, so that the plugin starts it again, and leaves the file to its new owner.
+      await waitFor(() => helper.child.exitCode !== null, 6_000, 'the helper to exit');
+      expect(helper.child.exitCode).toBe(1);
+      expect(helper.stderr.join('')).toContain('another live peer took the name "reviewer"');
+      expect(JSON.parse(readFileSync(helper.ready.idFile, 'utf8')).shortId).toBe('01a1f61d');
+
+      // The next helper of the session has a name of its own.
+      const next = await startListener({ runtime, runtimeDir, sessionId: '11111111-2222-3333-4444-555555555555', name: 'reviewer' });
+      expect(next.ready.identity.name).toBe('claude:11111111');
+      expect(String(next.ready.warning)).toContain('"reviewer" belongs to another live peer');
+    }, 30_000);
 
     test('exits and cleans up when the Claude Code process named in CLAUDE_PID is gone', async () => {
       const runtimeDir = tempRuntimeDir();

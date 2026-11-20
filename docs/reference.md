@@ -9,7 +9,7 @@ The plugin is named `tattler`, so the model sees the tools as `mcp__tattler__<na
 No input. Returns this session's identity and one line per live peer:
 
 ```
-This session: claude:1a2b3c4d         [shortId: 1a2b3c4d]
+This session: claude:1a2b3c4d [shortId: 1a2b3c4d]
 Peers:
 - sandpiper-agent         [shortId: 01a1efe7]
 ```
@@ -32,8 +32,8 @@ Errors the model can get:
 | --- | --- |
 | `No live peer with id <id> to receive message` | No live peer matches `id` under `addressType`. |
 | `Message length <n> bytes > 4096 bytes (maximum allowed message size)` | The text is too long. |
-| `Message is too long once encoded: <n> bytes > 6144 bytes. …` | The text fits, but its frame does not. Quotes, backslashes and line breaks each take two bytes in a frame. |
-| `Message is empty; nothing was sent` | The text is empty or only whitespace. |
+| `Message frame <n> bytes > 6144 bytes once encoded; …` | The text fits, but its frame does not. Quotes, backslashes and line breaks each take two bytes in a frame. |
+| `Message is empty` | The text is empty or only whitespace. |
 | `Error sending message <id>: Error: <reason>` | The peer did not acknowledge, rejected the frame, or timed out after 5 seconds. |
 | `Tattler is not connected, so nothing was sent or listed. Reason: <reason>.` | The helper process is not running. |
 | `send_peer_message failed: <reason>` | The helper could not be run. |

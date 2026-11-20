@@ -135,7 +135,7 @@ export interface PeerLine {
 export function peerListText(self: PeerLine | undefined, peers: readonly PeerLine[]): string {
   const lines: string[] = []
   if (self) {
-    lines.push(`This session: ${self.name}         [shortId: ${self.shortId}]`)
+    lines.push(`This session: ${self.name} [shortId: ${self.shortId}]`)
   }
   if (peers.length === 0) {
     lines.push('No active peers available')

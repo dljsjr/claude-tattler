@@ -106,7 +106,7 @@ for (const runtime of RUNTIMES) {
       expect(existsSync(helper.ready.identity.socketPath)).toBe(true);
       expect(existsSync(helper.ready.idFile)).toBe(true);
 
-      // Sandpiper's list_peers shows the helper. (It also lists itself.)
+      // Sandpiper's list_peers shows the helper, and names itself on a line of its own.
       const listed = await piper.ask({ do: 'list' }, 'listed');
       expect(String(listed.text)).toContain('- claude:11111111         [shortId: 11111111]');
 
@@ -149,37 +149,33 @@ for (const runtime of RUNTIMES) {
       expect(String(helper.ready.warning)).toContain('"reviewer" belongs to another live peer');
       expect(JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId).toBe('01a1f61d');
 
+      // Both draw the list the same way.
       const listed = await piper.ask({ do: 'list' }, 'listed');
-      expect(String(listed.text)).toContain('- reviewer         [shortId: 01a1f61d]');
-      expect(String(listed.text)).toContain('- claude:11111111         [shortId: 11111111]');
+      expect(String(listed.text)).toBe(
+        'This session: reviewer [shortId: 01a1f61d]\nPeers:\n- claude:11111111         [shortId: 11111111]',
+      );
     }, 60_000);
 
-    test('when a Sandpiper session takes its name, the helper steps back to a name of its own', async () => {
+    test('a Sandpiper session does not take the name of a live helper', async () => {
       const { base, dir } = runtimeBase();
       const helper = await startListener({ runtime, runtimeDir: dir, sessionId: HELPER_SESSION, name: 'reviewer' });
-      // Sandpiper takes the name: it replaces the identity file with its own.
       const piper = await startSandpiper(base, PIPER_SESSION, 'reviewer');
-      expect(JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId).toBe('01a1f61d');
 
-      // The helper notices and exits, so that the plugin starts it again.
-      await waitFor(() => helper.child.exitCode !== null, 6_000, 'the helper to exit');
-      expect(helper.child.exitCode).toBe(1);
-      expect(helper.stderr.join('')).toContain('another live peer took the name "reviewer"');
-      // It left the name's file alone: it belongs to the Sandpiper session now.
-      expect(JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId).toBe('01a1f61d');
-
-      // The next helper of the session, as the plugin starts it, has a name of its own.
-      const next = await startListener({ runtime, runtimeDir: dir, sessionId: HELPER_SESSION, name: 'reviewer' });
-      expect(next.ready.identity.name).toBe('claude:11111111');
+      // Sandpiper falls back to its default name. The name's file still names the helper.
+      expect(JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId).toBe('11111111');
       const listed = await piper.ask({ do: 'list' }, 'listed');
-      expect(String(listed.text)).toContain('- claude:11111111         [shortId: 11111111]');
+      expect(String(listed.text)).toBe(
+        'This session: session:01a1f61d [shortId: 01a1f61d]\nPeers:\n- reviewer         [shortId: 11111111]',
+      );
+      const peers = (await runCli(runtime, ['list', `--runtime-dir=${dir}`, `--self-socket=${helper.ready.identity.socketPath}`])).json.peers;
+      expect(peers).toEqual([{ name: 'session:01a1f61d', shortId: '01a1f61d', socketPath: join(dir, '01a1f61d.sock') }]);
 
-      // The Sandpiper session's exit removes its file. Nothing of the helper's is touched.
+      // The Sandpiper session's exit leaves the helper's files alone.
       await piper.end('exit');
       await sleep(1_500);
-      expect(existsSync(next.ready.idFile)).toBe(true);
-      const peers = (await runCli(runtime, ['list', `--runtime-dir=${dir}`])).json.peers;
-      expect(peers).toEqual([{ name: 'claude:11111111', shortId: '11111111', socketPath: next.ready.identity.socketPath }]);
+      expect(helper.child.exitCode).toBeNull();
+      expect(existsSync(helper.ready.idFile)).toBe(true);
+      expect(JSON.parse(readFileSync(join(dir, 'reviewer.id'), 'utf8')).shortId).toBe('11111111');
     }, 60_000);
   });
 }

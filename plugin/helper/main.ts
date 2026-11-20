@@ -529,7 +529,7 @@ async function runSend(args: string[]): Promise<number> {
   }
 
   if (message.trim().length === 0) {
-    await writeJsonLine({ ok: false, code: 'empty', error: 'Message is empty; nothing was sent' });
+    await writeJsonLine({ ok: false, code: 'empty', error: 'Message is empty' });
     return EXIT_OK;
   }
 
@@ -551,7 +551,7 @@ async function runSend(args: string[]): Promise<number> {
     await writeJsonLine({
       ok: false,
       code: 'too-long',
-      error: `Message is too long once encoded: ${frameLength} bytes > ${MAX_PROTOCOL_REQUEST_BYTES} bytes. Quotes, backslashes and line breaks each count twice; shorten the message.`,
+      error: `Message frame ${frameLength} bytes > ${MAX_PROTOCOL_REQUEST_BYTES} bytes once encoded; quotes, backslashes, and line breaks count double. Shorten the message.`,
     });
     return EXIT_OK;
   }

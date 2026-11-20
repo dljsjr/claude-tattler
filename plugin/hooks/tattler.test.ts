@@ -1116,13 +1116,13 @@ describe('tools', () => {
     await start($, w)
     const listed = await $.tool.run({ tool: LIST, tool_use_id: 'toolu_1' })
     expect(listed.result).toBe(
-      'This session: claude:11111111         [shortId: 11111111]\nPeers:\n- piper         [shortId: 01a1f61d]',
+      'This session: claude:11111111 [shortId: 11111111]\nPeers:\n- piper         [shortId: 01a1f61d]',
     )
     expect(w.runs.at(-1)?.argv.slice(2)).toEqual(['list', `--self-socket=${SELF.socketPath}`, '--namespace=sandpiper'])
 
     w.state.peers = []
     const empty = await $.tool.run({ tool: LIST, tool_use_id: 'toolu_2' })
-    expect(empty.result).toBe('This session: claude:11111111         [shortId: 11111111]\nNo active peers available')
+    expect(empty.result).toBe('This session: claude:11111111 [shortId: 11111111]\nNo active peers available')
   })
 
   test('list_peers reports a helper that could not list, instead of an empty list', async ($, on) => {

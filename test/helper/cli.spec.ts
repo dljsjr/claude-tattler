@@ -444,7 +444,7 @@ for (const runtime of RUNTIMES) {
           '"'.repeat(4096),
         );
         expect(result.json).toMatchObject({ ok: false, code: 'too-long' });
-        expect(String(result.json.error)).toMatch(/^Message is too long once encoded: \d+ bytes > 6144 bytes\./);
+        expect(String(result.json.error)).toMatch(/^Message frame \d+ bytes > 6144 bytes once encoded; quotes, backslashes, and line breaks count double\. Shorten the message\.$/);
         await sleep(100);
         expect(bob.messages()).toEqual([]);
       });

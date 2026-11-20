@@ -69,43 +69,35 @@ The helper does not take a name that another live peer holds. It uses the defaul
 
 ## Differences from Sandpiper
 
+Compared with Sandpiper's Tattler as of 2026-11-20.
+
 | Area | Sandpiper | This plugin |
 | --- | --- | --- |
 | Default name | `session:<shortId>` | `claude:<shortId>`, so a peer can tell the harness. The prefix is an option. |
 | Choosing a name | `--tattler-id` flag | `TATTLER_ID` in the launch environment, or `/tattler name`. A mod cannot add a command-line flag. |
 | Stored name | Every name, in the session file. | Only a chosen name, in the plugin store. The 200 newest are kept. |
 | Fork | Keeps the parent's name and its undelivered messages: both are in the copied session file. | A new session. The undelivered messages stay with the parent. A chosen name is carried only by a fork in the same process. |
-| A name in use | Takes it. The other session loses its identity file. | Leaves it with the live peer and uses the default name. |
+| Name taken later by a peer that does not follow the name rule | The session keeps running without an identity file. | The helper restarts under the default name. |
 | Namespace | From the harness's config directory (`sandpiper`, or `pi` for a stock Pi). | `sandpiper` unless the option or `TATTLER_RUNTIME_NAMESPACE` says otherwise. |
 | Tool names | `list_peers`, `send_peer_message`, `tattler_receive` | The same, under the `mcp__tattler__` prefix that Claude Code gives a plugin's tools. |
 | Tool loading | Deferred: loaded through tool search. | Always listed, so the cue can name `tattler_receive` and the model can call it at once. |
 | `tattler_receive` | Ends the turn. The batch arrives in a new turn. | Returns the batch as the tool's result, in the same turn. A Claude Code tool cannot end a turn, and ending one would run the person's Stop hooks. |
-| Cue text | A system notification with instructions and the pending count. | Plain text with the count and the senders at that moment, and a line that the messages are delivered after the turn. |
-| Cue ignored | The messages wait for the next run, which may never start. | The batch is delivered when the turn ends. |
+| Cue text | A system notification with instructions and the pending count. | Plain text with the count and the senders at that moment. |
 | After an interrupt | A message to the idle session starts a run. | The message waits for the person's next prompt. Claude Code refuses a plugin's prompt until then. |
-| `list_peers` | Lists the session itself among the peers, in directory order. | Names the session on its own line and lists the other peers by name. |
-| Message to itself | Delivered: the session is in its own peer list. | Refused with `No live peer with id …`. |
-| Empty message | Sent, then rejected by the peer. | Refused before sending. |
-| Message over 4096 bytes | `Message <recipient> length <n> > 4096 …`, after the peer lookup. | `Message length <n> bytes > 4096 bytes …`, before the peer lookup. |
-| Frame over 6144 bytes | Sent. The peer rejects it with an error that names no message. | Refused before sending, with the reason. |
-| Protocol error text | Whole. | Cut at 400 characters, and further if needed, so that the reply fits the sender's 2048-byte limit. |
+| Order of `list_peers` | Directory order. | By name. |
+| Protocol error text | Cut at 400 characters. | Cut at 400 characters, and further if needed, so that the reply fits the sender's 2048-byte limit. |
 | Acknowledgement | Sent in the same step that queues the message. | Sent when the message has left the helper for the mod. If the session has stopped reading, the sender gets an error. |
-| Startup takeover | Replaces any socket that does not answer in 300 ms. | Replaces only a socket that refuses connections. |
-| Missing identity file | Stays missing. | Written again within a second. |
-| Name taken later by another session | The first session has no name until it restarts. | The helper restarts under the default name. |
-| Server read timeout | None. | 10 seconds. |
-| Half-closed sender | The reply can be lost. | The reply is delivered. |
 | Inbox size | No limit. | 200 waiting messages, and 48,000 characters in one delivery. |
 | Stored inbox | In the session file, for as long as the file exists. | In the plugin store. Those of the 50 newest sessions are kept. |
 | Permission prompts | None. | None by default. Set `autoApprove` to `false` to be asked. |
 | What the person sees | Nothing for a direct message. | A one-line prompt row or a one-line tool result that names the senders. A status row while messages are pending. Claude Code has no hidden prompt for a plugin. |
 | Chorus rooms, room log | Included. | Not included. A Chorus frame gets a protocol error. |
 
-Everything else follows Sandpiper: how the runtime directory's base is found, the short ID and its growth on collision, the identity file's name and content, the frames and their limits, the receiver's error texts, the send error text, peer discovery, the dead-endpoint sweep, the batch format, the pending inbox states, and the one-cue rule.
+Everything else follows Sandpiper: how the runtime directory's base is found, the short ID and its growth on collision, the identity file's name and content, the frames and their limits, the receiver's error texts, the send result and error texts, peer discovery and the `list_peers` text, the rule that a live peer keeps its name, the startup takeover of refused sockets only, the dead-endpoint sweep, the once-a-second repair of a missing identity file or socket, the 10-second read timeout, the batch format, the pending inbox states, the one-cue rule, and delivery at the end of a turn when the cue was ignored.
 
 ## Limits
 
 - Terminal only. The mod starts processes, which Claude Code allows only in the CLI.
 - No authentication. Any process of the same user can send a message under any name. Claude treats a peer's message as information, not as an instruction from its user. Sender names are reduced to plain characters wherever the plugin shows them outside the batch.
-- A peer that is suspended for a long time can look dead to the sweep of another session, which then removes its files. The helper notices when it runs again and rebinds. Sandpiper sessions have the same exposure and do not recover.
+- A peer that is suspended for a long time can look dead to the sweep of another session, which then removes its files. The helper notices when it runs again and rebinds, as a Sandpiper session does.
 - The mod API is early access. A Claude Code release can change it.

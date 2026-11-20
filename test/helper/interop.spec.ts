@@ -165,7 +165,7 @@ for (const runtime of RUNTIMES) {
       // 4096 bytes of text is allowed, but each quote is two bytes in the frame: over Sandpiper's 6144.
       const sent = await runCli(runtime, ['send', '--from=claude:11111111', '--to=piper', `--runtime-dir=${runtimeDir}`], '"'.repeat(4096));
       expect(sent.json).toMatchObject({ ok: false, code: 'too-long' });
-      expect(String(sent.json.error)).toMatch(/^Message is too long once encoded: \d+ bytes > 6144 bytes\./);
+      expect(String(sent.json.error)).toMatch(/^Message frame \d+ bytes > 6144 bytes once encoded; /);
       expect(piper.delivered).toEqual([]);
 
       // The largest frame the helper does send is one Sandpiper accepts.
