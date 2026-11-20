@@ -2,6 +2,7 @@
   "name": "claude-tattler",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Tattler inter-agent messaging for Claude Code: a mod plus a socket helper process",
   "scripts": {

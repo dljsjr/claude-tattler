@@ -60,3 +60,7 @@ To rename a running session, run `/tattler name <new-name>`. A name that another
 - [Reference](docs/reference.md): tools, command, options, environment, files, the helper's commands, the wire protocol.
 - [Design](docs/design.md): how the plugin works and how it differs from Sandpiper's Tattler.
 - [How to develop and test](docs/development.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
