@@ -280,6 +280,16 @@ for (const runtime of RUNTIMES) {
         });
       }
 
+      test('keeps an error reply under the sender\'s reply limit', async () => {
+        const runtimeDir = tempRuntimeDir();
+        const listener = await startListener({ runtime, runtimeDir, sessionId: SESSION_A });
+        const raw = await rawExchange(listener.ready.identity.socketPath, frame({ format: 'x'.repeat(5000) }));
+        expect(Buffer.byteLength(raw, 'utf8')).toBeLessThan(2048);
+        const reply = JSON.parse(raw);
+        expect(reply.error.message).toStartWith('Unsupported incoming protocol frame format [xxxx');
+        expect(reply.error.correlatedMessageId).toBe('msg-1');
+      });
+
       test('rejects a partial frame when the peer stops writing', async () => {
         const runtimeDir = tempRuntimeDir();
         const listener = await startListener({ runtime, runtimeDir, sessionId: SESSION_A });
@@ -424,6 +434,21 @@ for (const runtime of RUNTIMES) {
         await waitFor(() => bob.messages().length === 1);
       });
 
+      test('refuses a message whose encoded frame would exceed the peer\'s frame limit', async () => {
+        const runtimeDir = tempRuntimeDir();
+        const bob = await startListener({ runtime, runtimeDir, sessionId: SESSION_B, name: 'bob' });
+        // 4096 bytes of text, but every quote is two bytes on the wire.
+        const result = await runCli(
+          runtime,
+          ['send', '--from', 'alice', '--to', 'bob', '--runtime-dir', runtimeDir],
+          '"'.repeat(4096),
+        );
+        expect(result.json).toMatchObject({ ok: false, code: 'too-long' });
+        expect(String(result.json.error)).toMatch(/^Message is too long once encoded: \d+ bytes > 6144 bytes\./);
+        await sleep(100);
+        expect(bob.messages()).toEqual([]);
+      });
+
       test('reports a peer that rejects the message', async () => {
         const runtimeDir = tempRuntimeDir();
         // A peer that answers every frame with a correlated protocol error.
@@ -447,7 +472,7 @@ for (const runtime of RUNTIMES) {
           'hello',
         );
         expect(result.json).toMatchObject({ ok: false, code: 'send-failed' });
-        expect(String(result.json.error)).toMatch(/^Error sending message [0-9a-f-]{36}: Peer rejected message ID /);
+        expect(String(result.json.error)).toMatch(/^Error sending message [0-9a-f-]{36}: Error: Peer rejected message ID /);
         expect(String(result.json.error)).toContain('no thanks');
       });
 

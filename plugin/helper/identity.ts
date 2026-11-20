@@ -2,7 +2,7 @@
 // `extensions/tattler/tattler-identity.ts` and the identity-file part of
 // `index.ts`.
 
-import { lstat, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, extname, join, normalize } from 'node:path';
 import { isSocketAlive, probeSocket } from './ipc.ts';
 import { isRecord, serializeIdentity, type TattlerIdentity } from './protocol.ts';
@@ -17,8 +17,20 @@ export interface PeerIdentity {
   readonly socketPath: string;
 }
 
+/** The longest sanitized name an identity file can carry: 255 bytes less `.id`. */
+const MAX_IDENTITY_NAME_BYTES = 252;
+
+/** The part of a name that survives in a file name. Empty when nothing does. */
+export function identityFileStem(name: string): string {
+  let stem = sanitizeFilename(name);
+  while (Buffer.byteLength(stem, 'utf8') > MAX_IDENTITY_NAME_BYTES) {
+    stem = [...stem].slice(0, -1).join('');
+  }
+  return stem;
+}
+
 export function identityFilePath(runtimeDir: string, name: string): string {
-  return normalize(join(runtimeDir, `${sanitizeFilename(name)}.id`));
+  return normalize(join(runtimeDir, `${identityFileStem(name)}.id`));
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -57,24 +69,21 @@ export async function readIdentityFile(identityFile: string): Promise<PeerIdenti
 }
 
 /**
- * Writes `<runtimeDir>/<sanitized name>.id`. A file left by an earlier run of
- * the same name is replaced.
+ * Writes `<runtimeDir>/<sanitized name>.id`. The file appears whole and in one
+ * step, in place of one left by an earlier run of the same name.
  */
 export async function writeIdentityFile(runtimeDir: string, identity: TattlerIdentity): Promise<string> {
   const idFilePath = identityFilePath(runtimeDir, identity.name);
-  if (await exists(idFilePath)) {
-    await unlink(idFilePath);
+  // The temporary name is short and does not end in `.id`, so no peer reads it.
+  const temporaryPath = join(runtimeDir, `.identity-${process.pid}-${Date.now().toString(36)}.tmp`);
+  try {
+    await writeFile(temporaryPath, serializeIdentity(identity), { mode: 0o644 });
+    await rename(temporaryPath, idFilePath);
+  } catch (err) {
+    await unlink(temporaryPath).catch(() => {});
+    throw err;
   }
-  await writeFile(idFilePath, serializeIdentity(identity), { flag: 'wx', mode: 0o644 });
   return idFilePath;
-}
-
-/** Removes the identity file only if it still names our socket. */
-export async function removeIdentityFileIfOwned(idFilePath: string, socketPath: string): Promise<void> {
-  const current = await readIdentityFile(idFilePath);
-  if (current?.socketPath === socketPath) {
-    await unlink(idFilePath).catch(() => {});
-  }
 }
 
 async function mapWithConcurrency<T, R>(

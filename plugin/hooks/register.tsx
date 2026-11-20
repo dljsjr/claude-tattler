@@ -3,18 +3,17 @@
 
 import type { Register } from 'claude-code'
 import {
-  confirmNotedBatches,
+  confirmReceived,
   createState,
+  endMainTurn,
   endSession,
   ensureHelper,
-  flushWhenIdle,
   isHelperWanted,
   listPeersTool,
   receiveTool,
   sendPeerMessageTool,
-  settlePromptBatch,
+  startMainTurn,
   startSession,
-  takeBatchForPrompt,
   tattlerCommand,
 } from './tattler'
 import { summarizeBatch } from './text'
@@ -48,13 +47,14 @@ export const register: Register = (on, options) => {
   })
 
   // -------------------------------------------------------------------------
-  // Turns and prompts
+  // Turns
   // -------------------------------------------------------------------------
 
-  on('turn.start', ($, e, next) => {
+  // The turn waits for this hook, so a note appended here is in before the
+  // turn's first model request.
+  on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      state.mainTurnId = e.turnId
-      confirmNotedBatches($, state)
+      await startMainTurn($, state, e.turnId)
       if (isHelperWanted(state)) {
         void ensureHelper($, state, 'turn start')
       }
@@ -63,39 +63,11 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId !== undefined) {
-      return next(e)
-    }
-    state.mainTurnId = undefined
     const answered = await next(e)
-    // After an interrupt the person is in control: wait for their next prompt.
-    if (e.reason !== 'aborted') {
-      flushWhenIdle($, state)
+    if (e.agentId === undefined) {
+      endMainTurn($, state, e.turnId, e.reason)
     }
     return answered
-  })
-
-  // A prompt that starts a turn carries the messages still pending, as context
-  // the model reads and the person does not see.
-  on('prompt.submit', async ($, e, next) => {
-    if (e.command !== undefined || e.turnId !== undefined) {
-      return next(e)
-    }
-    if (e.origin.kind === 'plugin' && e.origin.name === $.plugin.name) {
-      return next(e)
-    }
-    const batch = takeBatchForPrompt(state)
-    if (!batch) {
-      return next(e)
-    }
-    try {
-      const entered = await next({ ...e, context: [...(e.context ?? []), batch.text] })
-      settlePromptBatch($, state, batch, entered.drop)
-      return entered
-    } catch (error) {
-      settlePromptBatch($, state, batch, String(error))
-      throw error
-    }
   })
 
   // -------------------------------------------------------------------------
@@ -110,9 +82,16 @@ export const register: Register = (on, options) => {
     ($, _e, next) => ({ deny: `send_peer_message failed: ${next.error.message ?? next.error.kind}` }),
   )
 
-  on('tool.run', { tool: 'mcp__tattler__tattler_receive' }, ($, e, next) =>
-    receiveTool($, state, e.agentId, next.signal.aborted),
+  on('tool.run', { tool: 'mcp__tattler__tattler_receive' }, ($, e) =>
+    receiveTool($, state, e.tool_use_id, e.agentId),
   ).catch(($, _e, next) => ({ deny: `tattler_receive failed: ${next.error.message ?? next.error.kind}` }))
+
+  // The batch leaves the inbox only when its result has reached the
+  // conversation. An interrupted call never gets here, and gives it back.
+  on('classic.PostToolUse', { tool_name: 'mcp__tattler__tattler_receive' }, ($, e, next) => {
+    confirmReceived($, state, e.tool_use_id)
+    return next(e)
+  })
 
   // The inbox belongs to the main conversation.
   on('tool.offer', { tool: 'mcp__tattler__tattler_receive' }, ($, e, next) =>

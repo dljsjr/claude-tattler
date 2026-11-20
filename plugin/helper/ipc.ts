@@ -59,11 +59,9 @@ export async function probeSocket(
       clearTimeout(timeout);
       socket.removeAllListeners();
       socket.on('error', ignoreError);
-      if (result === 'alive') {
-        socket.end();
-      } else {
-        socket.destroy();
-      }
+      // Destroy, not end: a peer that never closes its side must not keep
+      // this socket, and with it a one-shot command, alive.
+      socket.destroy();
       resolve(result);
     };
     const timeout = setTimeout(() => finish('unknown'), timeoutMs);
@@ -137,10 +135,17 @@ function writeFrame(socket: net.Socket, frame: TattlerAckFrame | TattlerErrorFra
 // ---------------------------------------------------------------------------
 
 export interface TattlerServerHooks {
-  /** Called after the ACK is written. */
-  onMessage(message: TattlerAgentMessage): void;
+  /**
+   * Hands an accepted message to the session. The ACK is sent when this
+   * resolves. A rejection becomes a protocol error for the sender, so a
+   * message that could not be handed over is never acknowledged.
+   */
+  onMessage(message: TattlerAgentMessage): Promise<void> | void;
   onLog?(line: string): void;
 }
+
+/** How long a replied connection may stay open while the peer finishes writing and closes. */
+const CLOSE_LINGER_MS = 2_000;
 
 async function readIncomingFrameLine(socket: net.Socket): Promise<string | undefined> {
   const result = await readFirstLine(socket, MAX_PROTOCOL_REQUEST_BYTES);
@@ -185,21 +190,40 @@ async function handleConnection(socket: net.Socket, hooks: TattlerServerHooks): 
       return;
     }
 
-    writeFrame(socket, createAck(message.id));
     try {
-      hooks.onMessage(message);
-    } catch (dispatchErr) {
-      hooks.onLog?.(`error while dispatching message ${message.id}: ${errorMessage(dispatchErr)}`);
+      await hooks.onMessage(message);
+    } catch (handoffErr) {
+      hooks.onLog?.(`could not hand over message ${message.id}: ${errorMessage(handoffErr)}`);
+      writeFrame(
+        socket,
+        createProtocolError(`The session did not take the message: ${errorMessage(handoffErr)}`, message.id),
+      );
+      return;
     }
+    writeFrame(socket, createAck(message.id));
   } catch (receiveErr) {
     writeFrame(socket, createProtocolError(errorMessage(receiveErr)));
   } finally {
-    // Flush the reply, then close fully: a peer that never closes its side
-    // must not hold the connection open.
-    if (!socket.destroyed) {
-      socket.destroySoon();
-    }
+    closeAfterReply(socket);
   }
+}
+
+/**
+ * Ends our side and waits a short time for the peer to end its own. A sender
+ * that is still writing (a frame larger than the socket buffer) can then read
+ * the reply instead of failing on a closed socket. A peer that never closes
+ * is cut off when the time is up.
+ */
+function closeAfterReply(socket: net.Socket): void {
+  if (socket.destroyed) {
+    return;
+  }
+  socket.setTimeout(0);
+  socket.end();
+  socket.resume();
+  const linger = setTimeout(() => socket.destroy(), CLOSE_LINGER_MS);
+  linger.unref?.();
+  socket.once('close', () => clearTimeout(linger));
 }
 
 const serverConnections = new WeakMap<net.Server, Set<net.Socket>>();

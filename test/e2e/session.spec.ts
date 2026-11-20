@@ -186,14 +186,23 @@ describe('a Claude Code session with the Tattler mod', () => {
       );
       await waitFor(() => session.toolUses().some((use) => use.name === 'Bash'), 60_000, 'the Bash call');
       await sleep(1_000);
-      await peerSend(base, peer, me.name, 'Late note MANGO-7: reply to peer-c with the word LATER.');
+      await peerSend(base, peer, me.name, 'Late note MANGO-7: the nightly build is green.');
 
-      await waitFor(() => peer.messages().length === 1, 180_000, 'the reply after the turn');
-      expect(peer.messages()[0]).toMatchObject({ message: 'LATER' });
+      // Turn two ends without the batch; a third turn, started by the mod, carries it.
       await session.waitForResults(3);
-
       expect(session.toolUses().some((use) => use.name === RECEIVE)).toBe(false);
+      expect(batchNotes(session).filter((note) => note.includes('MANGO-7'))).toHaveLength(1);
       expect(deliveries(session, 'MANGO-7')).toBe(1);
+
+      const prompts = session.events.filter(
+        (event) => event.type === 'user' && (event.origin as { kind?: string } | undefined)?.kind === 'plugin',
+      );
+      expect(prompts).toHaveLength(1);
+      expect((prompts[0]?.plugin_prompt as { text?: string } | undefined)?.text).toStartWith(
+        '1 Tattler message from peer-c arrived',
+      );
+      // The model read it: its answer for that turn mentions what the peer said.
+      expect(String(session.results()[2]?.result)).toMatch(/build|MANGO|peer-c/i);
     },
     TEST_TIMEOUT_MS,
   );

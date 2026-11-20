@@ -30,8 +30,8 @@
     },
     "showStatus": {
       "type": "boolean",
-      "title": "Show status line",
-      "description": "Show this session's Tattler name in the status line.",
+      "title": "Show status row",
+      "description": "Show a status row while messages are pending or the helper is down.",
       "default": true
     }
   }

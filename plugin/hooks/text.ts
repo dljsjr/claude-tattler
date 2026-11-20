@@ -77,16 +77,39 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 ]
 
 export const NO_PENDING_TEXT = 'No pending Tattler messages.'
-export const NOT_READY_TEXT =
-  'Tattler is not connected: the socket helper is not running. Run /tattler to see why, then try again.'
+export const MORE_PENDING_TEXT = 'More Tattler messages are pending. Call tattler_receive again to read them.'
+export const NOT_READY_TEXT = 'Tattler is not connected, so nothing was sent or listed.'
 
 function unique(values: readonly string[]): string[] {
   return [...new Set(values)]
 }
 
+const MAX_NAME_LENGTH = 48
+const MAX_NAMES_LISTED = 5
+
+/**
+ * A peer chooses its own name, and names appear in text the model reads with
+ * more trust than a message: the cue and the prompt that starts a turn. Keep
+ * only characters that cannot spell an instruction. The batch itself carries
+ * the exact name, escaped, for the reply.
+ */
+export function safeName(name: string): string {
+  const cleaned = name.replace(/[^A-Za-z0-9._:@+-]/g, '_')
+  if (cleaned === '') {
+    return '_'
+  }
+  return cleaned.length > MAX_NAME_LENGTH ? `${cleaned.slice(0, MAX_NAME_LENGTH - 1)}…` : cleaned
+}
+
+function nameList(names: readonly string[]): string {
+  const safe = unique(names.map(safeName))
+  const shown = safe.slice(0, MAX_NAMES_LISTED).join(', ')
+  return safe.length > MAX_NAMES_LISTED ? `${shown} and ${safe.length - MAX_NAMES_LISTED} more` : shown
+}
+
 /** The mid-turn cue. The model decides whether to receive now or keep working. */
 export function pendingCueText(pending: readonly PendingMessage[]): string {
-  const senders = unique(pending.map((message) => message.from)).join(', ')
+  const senders = nameList(pending.map((message) => message.from))
   return [
     `Pending Tattler messages arrived while you were busy (${pending.length} pending, from: ${senders}).`,
     'If these messages may affect your current work, call the tattler_receive tool to receive them as a batch now.',
@@ -97,6 +120,11 @@ export function pendingCueText(pending: readonly PendingMessage[]): string {
 
 export function deliveredText(messageIdAck: string, peerName: string): string {
   return `Message ${messageIdAck} delivered to ${peerName}. This confirms delivery only; any reply from ${peerName} arrives as a separate message.`
+}
+
+/** A peer's name is its address, so it is shown as is, except that it cannot start a line of its own. */
+function oneLine(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f\u2028\u2029]/g, '?')
 }
 
 export interface PeerLine {
@@ -112,7 +140,7 @@ export function peerListText(self: PeerLine | undefined, peers: readonly PeerLin
   if (peers.length === 0) {
     lines.push('No active peers available')
   } else {
-    lines.push('Peers:', ...peers.map((peer) => `- ${peer.name}         [shortId: ${peer.shortId}]`))
+    lines.push('Peers:', ...peers.map((peer) => `- ${oneLine(peer.name)}         [shortId: ${oneLine(peer.shortId)}]`))
   }
   return lines.join('\n')
 }
@@ -134,8 +162,7 @@ export function wakeText(senders: readonly string[]): string {
 
 /** One line for the person: who the batch is from, never its content. */
 export function batchSummary(senders: readonly string[], count: number): string {
-  const from = unique(senders).join(', ')
-  return `${count} Tattler message${count === 1 ? '' : 's'} from ${from}`
+  return `${count} Tattler message${count === 1 ? '' : 's'} from ${nameList(senders)}`
 }
 
 function unescapeXml(value: string): string {

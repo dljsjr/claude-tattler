@@ -117,12 +117,15 @@ export function createAck(correlatedMessageId: string): TattlerAckFrame {
   return { id: uuidv7(), ack: { correlatedMessageId }, format: FORMAT_ACK };
 }
 
+/** Longer error texts are cut so that the reply line stays under the sender's reply limit. */
+const MAX_ERROR_MESSAGE_CHARS = 400;
+
 export function createProtocolError(message: string, correlatedMessageId?: string): TattlerErrorFrame {
   return {
     id: uuidv7(),
     error: {
       code: 'protocol-error',
-      message,
+      message: message.length > MAX_ERROR_MESSAGE_CHARS ? `${message.slice(0, MAX_ERROR_MESSAGE_CHARS)}…` : message,
       ...(correlatedMessageId === undefined ? {} : { correlatedMessageId }),
     },
     format: FORMAT_ERROR,

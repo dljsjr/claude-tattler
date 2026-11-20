@@ -108,18 +108,40 @@ export class PendingInbox {
       .map((item) => item.message);
   }
 
-  /** Takes every pending item into one batch. Returns undefined when none is pending. */
-  reserveBatch(): InboxBatch | undefined {
+  /**
+   * Takes pending items, oldest first, into one batch. The batch stops before
+   * the item that would take its text past `maxChars`; it always holds at
+   * least one item. Returns undefined when none is pending.
+   */
+  reserveBatch(maxChars: number = Number.POSITIVE_INFINITY): InboxBatch | undefined {
     const pendingItems = this.snapshot().filter((item) => item.state === 'pending');
     if (pendingItems.length === 0) {
       return undefined;
     }
     const batchId = `tattler-batch-${++this.nextBatch}`;
-    const items = pendingItems.map((item) => ({ ...item, state: 'reserved' as const, batchId }));
+    const items: InboxItem[] = [];
+    let length = formatInboxBatch([]).length;
+    for (const item of pendingItems) {
+      length += formatMessageLine(item.message).length + 1;
+      if (items.length > 0 && length > maxChars) {
+        break;
+      }
+      items.push({ ...item, state: 'reserved', batchId });
+    }
     for (const item of items) {
       this.items.set(item.key, item);
     }
     return { batchId, items, text: formatInboxBatch(items.map((item) => item.message)) };
+  }
+
+  /** Removes the oldest pending item and returns its message. Used to keep the inbox bounded. */
+  dropOldestPending(): PendingMessage | undefined {
+    const oldest = this.snapshot().find((item) => item.state === 'pending');
+    if (!oldest) {
+      return undefined;
+    }
+    this.items.delete(oldest.key);
+    return oldest.message;
   }
 
   markBatchHandedToTurn(batchId: string): void {
@@ -217,12 +239,13 @@ export function escapeXml(value: string): string {
 export function formatInboxBatch(messages: readonly PendingMessage[]): string {
   return [
     `<tattler_inbox pending="${messages.length}" visibility="hidden">`,
-    ...messages.map(
-      (message) =>
-        `  <message from="${escapeXml(message.from)}" id="${escapeXml(message.id)}">${escapeXml(message.message)}</message>`,
-    ),
+    ...messages.map(formatMessageLine),
     '</tattler_inbox>',
   ].join('\n');
+}
+
+function formatMessageLine(message: PendingMessage): string {
+  return `  <message from="${escapeXml(message.from)}" id="${escapeXml(message.id)}">${escapeXml(message.message)}</message>`;
 }
 
 /** UTF-8 byte length without `Buffer` or `TextEncoder`. */

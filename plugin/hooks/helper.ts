@@ -22,7 +22,7 @@ export interface HelperConfig {
 }
 
 export type HelperEvent =
-  | { readonly event: 'ready'; readonly identity: Identity; readonly runtimeDir: string }
+  | { readonly event: 'ready'; readonly identity: Identity; readonly runtimeDir: string; readonly warning?: string }
   | { readonly event: 'message'; readonly message: PendingMessage }
   | { readonly event: 'fatal'; readonly message: string }
 
@@ -86,9 +86,12 @@ export function parseHelperEvent(line: string): HelperEvent | undefined {
   switch (parsed.event) {
     case 'ready': {
       const identity = parseIdentity(parsed.identity)
-      return identity && typeof parsed.runtimeDir === 'string'
-        ? { event: 'ready', identity, runtimeDir: parsed.runtimeDir }
-        : undefined
+      if (!identity || typeof parsed.runtimeDir !== 'string') {
+        return undefined
+      }
+      return typeof parsed.warning === 'string'
+        ? { event: 'ready', identity, runtimeDir: parsed.runtimeDir, warning: parsed.warning }
+        : { event: 'ready', identity, runtimeDir: parsed.runtimeDir }
     }
     case 'message': {
       const message = parseMessage(parsed.message)

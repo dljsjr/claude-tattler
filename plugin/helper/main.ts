@@ -18,7 +18,14 @@ import { stat, unlink } from 'node:fs/promises';
 import type * as net from 'node:net';
 import { join, normalize } from 'node:path';
 import { parseArgs } from 'node:util';
-import { listPeers, removeIdentityFileIfOwned, sweepDeadEndpoints, writeIdentityFile } from './identity.ts';
+import {
+  identityFilePath,
+  identityFileStem,
+  listPeers,
+  readIdentityFile,
+  sweepDeadEndpoints,
+  writeIdentityFile,
+} from './identity.ts';
 import {
   createTattlerServer,
   listenOnSocket,
@@ -32,6 +39,8 @@ import {
   type AddressType,
   errorMessage,
   MAX_MESSAGE_BYTES,
+  MAX_PROTOCOL_REQUEST_BYTES,
+  serializeAgentMessage,
   sessionShortIdGenerator,
   type TattlerAgentMessage,
   type TattlerIdentity,
@@ -45,7 +54,8 @@ export const DEFAULT_NAME_PREFIX = 'claude';
 /** How long `listen` waits for an earlier instance of the same session to let go of its socket. */
 const SELF_COLLISION_GRACE_MS = 2_500;
 const SELF_COLLISION_POLL_MS = 100;
-const PARENT_POLL_MS = 1_000;
+/** How often `listen` checks that its session is alive and that its identity file is in place. */
+const WATCH_INTERVAL_MS = 1_000;
 /** Another session's refused socket is treated as dead only after this long, so one between bind and listen is kept. */
 const DEAD_ENDPOINT_MIN_AGE_MS = 10_000;
 
@@ -53,12 +63,29 @@ const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
 const EXIT_USAGE = 2;
 
-function writeJsonLine(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value)}\n`);
+/** Writes one JSON line on stdout. Resolves when the line has left this process. */
+function writeJsonLine(value: unknown): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(`${JSON.stringify(value)}\n`, (err) => (err ? reject(err) : resolve()));
+  });
 }
 
+// When the session is gone, stderr is a broken pipe. A failed log line must
+// not become an error of its own.
+let isStderrUsable = true;
+process.stderr.on('error', () => {
+  isStderrUsable = false;
+});
+
 function logLine(line: string): void {
-  process.stderr.write(`tattler-helper: ${line}\n`);
+  if (!isStderrUsable) {
+    return;
+  }
+  try {
+    process.stderr.write(`tattler-helper: ${line}\n`);
+  } catch {
+    isStderrUsable = false;
+  }
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -81,11 +108,12 @@ async function fileToken(path: string): Promise<FileToken | undefined> {
   }
 }
 
-/** Unlinks the path only if it is still the file we created. */
-async function unlinkIfSame(path: string, token: FileToken | undefined): Promise<void> {
-  const current = await fileToken(path);
-  if (token && current && current.dev === token.dev && current.ino === token.ino) {
-    await unlink(path).catch(() => {});
+function isSameFileSync(path: string, token: FileToken | undefined): boolean {
+  try {
+    const stats = statSync(path);
+    return token !== undefined && stats.dev === token.dev && stats.ino === token.ino;
+  } catch {
+    return false;
   }
 }
 
@@ -123,7 +151,8 @@ async function probeWithGrace(socketPath: string, graceMs: number): Promise<Sock
 async function bindSessionSocket(
   runtimeDir: string,
   sessionId: string,
-  onMessage: (message: TattlerAgentMessage) => void,
+  onMessage: (message: TattlerAgentMessage) => Promise<void>,
+  onBound: (bound: BoundSocket) => void,
 ): Promise<BoundSocket> {
   let isFirstCandidate = true;
   for (const shortId of sessionShortIdGenerator(sessionId)) {
@@ -144,7 +173,9 @@ async function bindSessionSocket(
     const server = createTattlerServer({ onMessage, onLog: logLine });
     try {
       await listenOnSocket(server, socketPath);
-      return { server, shortId, socketPath };
+      const bound = { server, shortId, socketPath };
+      onBound(bound);
+      return bound;
     } catch (netErr) {
       server.close();
       logLine(`error creating UDS IPC server at ${socketPath}: ${errorMessage(netErr)}`);
@@ -162,6 +193,19 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+/**
+ * True when another live peer already answers to this name: its identity file
+ * exists and points at a live socket that is not ours. Sandpiper would take
+ * the name anyway and leave that peer nameless; this helper does not.
+ */
+async function isNameTaken(runtimeDir: string, name: string, ownSocketPath: string): Promise<boolean> {
+  const existing = await readIdentityFile(identityFilePath(runtimeDir, name));
+  if (!existing || normalize(existing.socketPath) === ownSocketPath) {
+    return false;
+  }
+  return (await probeSocket(existing.socketPath)) === 'alive';
+}
+
 async function runListen(args: string[]): Promise<number> {
   const { values } = parseArgs({
     args,
@@ -174,131 +218,225 @@ async function runListen(args: string[]): Promise<number> {
     },
   });
 
+  // Read before any wait: a parent that dies during startup must be noticed.
+  const parentPid = process.ppid;
+  const enginePid = Number.parseInt(process.env.CLAUDE_PID ?? '', 10);
+  const isSessionGone = (): boolean =>
+    process.ppid !== parentPid ||
+    !isProcessAlive(parentPid) ||
+    (Number.isInteger(enginePid) && enginePid > 1 && !isProcessAlive(enginePid));
+
   const sessionId = nonEmpty(values['session-id']);
   if (!sessionId) {
-    writeJsonLine({ event: 'fatal', message: 'listen requires --session-id' });
+    await writeJsonLine({ event: 'fatal', message: 'listen requires --session-id' });
     return EXIT_USAGE;
   }
 
-  let bound: BoundSocket;
-  let runtimeDir: string;
-  try {
-    runtimeDir = await resolveRuntimeDir({ runtimeDir: values['runtime-dir'], namespace: values.namespace });
-    bound = await bindSessionSocket(runtimeDir, sessionId, (message) => {
-      writeJsonLine({ event: 'message', message });
-    });
-  } catch (err) {
-    writeJsonLine({ event: 'fatal', message: errorMessage(err) });
-    return EXIT_FAILURE;
-  }
-
-  const { server, shortId, socketPath } = bound;
-  const socketToken = await fileToken(socketPath);
-
-  // A stored name wins, then the launch environment, then the default.
-  const name =
-    nonEmpty(values.name) ??
-    nonEmpty(process.env[TATTLER_ID_ENV_KEY]) ??
-    `${nonEmpty(values['name-prefix']) ?? DEFAULT_NAME_PREFIX}:${shortId}`;
-  const identity: TattlerIdentity = { id: uuidv7(), name, shortId, socketPath };
-
+  // What this process owns so far. The handlers below act on whatever is here,
+  // so a signal at any moment after the bind leaves nothing behind.
+  let bound: BoundSocket | undefined;
+  let socketToken: FileToken | undefined;
+  let identity: TattlerIdentity | undefined;
   let idFilePath: string | undefined;
   let idFileToken: FileToken | undefined;
+  let pendingIdentityWrite: Promise<unknown> = Promise.resolve();
   let shuttingDown = false;
+
+  const identityFileIsOursSync = (): boolean => {
+    if (!idFilePath || !bound || !isSameFileSync(idFilePath, idFileToken)) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(idFilePath, 'utf8')) as { socketPath?: unknown };
+      return parsed.socketPath === bound.socketPath;
+    } catch {
+      return false;
+    }
+  };
+
+  const removeIdentityFileSync = (): void => {
+    try {
+      if (idFilePath && identityFileIsOursSync()) {
+        unlinkSync(idFilePath);
+      }
+    } catch {
+      // Best effort.
+    }
+  };
+
+  const removeOwnFilesSync = (): void => {
+    removeIdentityFileSync();
+    try {
+      if (bound && isSameFileSync(bound.socketPath, socketToken)) {
+        unlinkSync(bound.socketPath);
+      }
+    } catch {
+      // Best effort.
+    }
+  };
+
   const shutdown = async (exitCode: number): Promise<void> => {
     if (shuttingDown) {
       return;
     }
+    // From here on a frame that arrives is refused, not acknowledged and lost.
     shuttingDown = true;
-    // Order matters: a new helper of the same session cannot bind this socket
-    // until the server closes, so our identity file is gone before it writes
-    // its own.
-    if (idFilePath) {
-      const current = await fileToken(idFilePath);
-      if (!idFileToken || (current && current.ino === idFileToken.ino && current.dev === idFileToken.dev)) {
-        await removeIdentityFileIfOwned(idFilePath, socketPath).catch(() => {});
-      }
+    await pendingIdentityWrite.catch(() => {});
+    // The name goes first, so that no peer finds a name whose socket is gone.
+    removeIdentityFileSync();
+    if (bound && isSameFileSync(bound.socketPath, socketToken)) {
+      // Closing the server removes the socket path. It is skipped when another
+      // process has taken the path over.
+      await shutdownTattlerServer(bound.server);
     }
-    await shutdownTattlerServer(server);
-    // Node removes the socket file on close. Bun does not.
-    await unlinkIfSame(socketPath, socketToken);
+    removeOwnFilesSync();
     process.exit(exitCode);
   };
 
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
     process.on(signal, () => void shutdown(EXIT_OK));
   }
-  process.stdout.on('error', () => void shutdown(EXIT_OK));
-  process.on('uncaughtException', (err) => {
-    logLine(`uncaught exception: ${errorMessage(err)}`);
-    void shutdown(EXIT_FAILURE);
-  });
-  process.on('unhandledRejection', (err) => {
-    logLine(`unhandled rejection: ${errorMessage(err)}`);
-    void shutdown(EXIT_FAILURE);
-  });
-
   // `process.exit` paths skip the handlers above; an exit listener may only do
   // synchronous work.
-  const isSameFileSync = (path: string, token: FileToken | undefined): boolean => {
-    try {
-      const stats = statSync(path);
-      return token !== undefined && stats.dev === token.dev && stats.ino === token.ino;
-    } catch {
-      return false;
+  process.on('exit', removeOwnFilesSync);
+  process.stdout.on('error', () => void shutdown(EXIT_OK));
+  const onUnexpected = (kind: string, err: unknown): void => {
+    if (shuttingDown) {
+      // A second failure while shutting down: leave at once, with the files removed.
+      removeOwnFilesSync();
+      process.exit(EXIT_FAILURE);
     }
+    logLine(`${kind}: ${errorMessage(err)}`);
+    void shutdown(EXIT_FAILURE);
   };
-  const identityFileIsOursSync = (): boolean => {
-    if (!idFilePath || !isSameFileSync(idFilePath, idFileToken)) {
-      return false;
-    }
-    try {
-      const parsed = JSON.parse(readFileSync(idFilePath, 'utf8')) as { socketPath?: unknown };
-      return parsed.socketPath === socketPath;
-    } catch {
-      return false;
-    }
-  };
-  process.on('exit', () => {
-    try {
-      if (idFilePath && identityFileIsOursSync()) {
-        unlinkSync(idFilePath);
-      }
-      if (isSameFileSync(socketPath, socketToken)) {
-        unlinkSync(socketPath);
-      }
-    } catch {
-      // Best effort.
-    }
-  });
-
-  // The session that started us is gone if our parent changes or its process ends.
-  const parentPid = process.ppid;
-  const enginePid = Number.parseInt(process.env.CLAUDE_PID ?? '', 10);
-  setInterval(() => {
-    const parentGone = process.ppid !== parentPid || !isProcessAlive(parentPid);
-    const engineGone = Number.isInteger(enginePid) && enginePid > 1 && !isProcessAlive(enginePid);
-    if (parentGone || engineGone) {
+  process.on('uncaughtException', (err) => onUnexpected('uncaught exception', err));
+  process.on('unhandledRejection', (err) => onUnexpected('unhandled rejection', err));
+  // The session can end while this process is still starting.
+  const startupWatch = setInterval(() => {
+    if (isSessionGone()) {
       void shutdown(EXIT_OK);
     }
-  }, PARENT_POLL_MS);
+  }, WATCH_INTERVAL_MS);
 
+  let runtimeDir: string;
   try {
-    idFilePath = await writeIdentityFile(runtimeDir, identity);
-    idFileToken = await fileToken(idFilePath);
+    runtimeDir = await resolveRuntimeDir({ runtimeDir: values['runtime-dir'], namespace: values.namespace });
+    await bindSessionSocket(
+      runtimeDir,
+      sessionId,
+      // The ACK waits for this line to leave the process. If the session has
+      // stopped reading, the sender gets an error instead of an ACK.
+      (message) => (shuttingDown ? Promise.reject(new Error('the session is ending')) : writeJsonLine({ event: 'message', message })),
+      (justBound) => {
+        bound = justBound;
+        socketToken = (() => {
+          try {
+            const stats = statSync(justBound.socketPath);
+            return { dev: stats.dev, ino: stats.ino };
+          } catch {
+            return undefined;
+          }
+        })();
+      },
+    );
   } catch (err) {
-    writeJsonLine({ event: 'fatal', message: `could not write identity file: ${errorMessage(err)}` });
+    await writeJsonLine({ event: 'fatal', message: errorMessage(err) }).catch(() => {});
     await shutdown(EXIT_FAILURE);
     return EXIT_FAILURE;
   }
+  if (!bound || shuttingDown) {
+    return EXIT_OK;
+  }
+  const { shortId, socketPath } = bound as BoundSocket;
 
-  writeJsonLine({
+  // A stored name wins, then the launch environment, then the default.
+  const defaultName = `${nonEmpty(values['name-prefix']) ?? DEFAULT_NAME_PREFIX}:${shortId}`;
+  const wantedName = nonEmpty(values.name) ?? nonEmpty(process.env[TATTLER_ID_ENV_KEY]) ?? defaultName;
+  let name = wantedName;
+  let warning: string | undefined;
+  if (wantedName !== defaultName) {
+    if (identityFileStem(wantedName) === '') {
+      // Peers find a name through its identity file, and this name leaves no file name.
+      warning = `The name ${JSON.stringify(wantedName)} cannot be used as a file name, so this session is ${defaultName}.`;
+    } else if (await isNameTaken(runtimeDir, wantedName, socketPath)) {
+      warning = `The name ${JSON.stringify(wantedName)} belongs to another live peer, so this session is ${defaultName}.`;
+    }
+    if (warning !== undefined) {
+      name = defaultName;
+      logLine(warning);
+    }
+  }
+  identity = { id: uuidv7(), name, shortId, socketPath };
+
+  const publishIdentity = async (): Promise<void> => {
+    if (!identity) {
+      return;
+    }
+    idFilePath = await writeIdentityFile(runtimeDir, identity);
+    idFileToken = await fileToken(idFilePath);
+  };
+
+  try {
+    pendingIdentityWrite = publishIdentity();
+    await pendingIdentityWrite;
+  } catch (err) {
+    await writeJsonLine({ event: 'fatal', message: `could not write identity file: ${errorMessage(err)}` }).catch(() => {});
+    await shutdown(EXIT_FAILURE);
+    return EXIT_FAILURE;
+  }
+  if (shuttingDown) {
+    return EXIT_OK;
+  }
+
+  // From here on one watch does three things. It ends this process when the
+  // session is gone. It ends it when the socket file is gone or replaced (a
+  // sweep by another session can remove the file of a peer that was suspended):
+  // the mod then starts a new helper, which binds again. And it keeps the
+  // identity file in place, which another session's exit can remove when two
+  // names share one file name.
+  clearInterval(startupWatch);
+  let isRepairing = false;
+  setInterval(() => {
+    if (isSessionGone()) {
+      void shutdown(EXIT_OK);
+      return;
+    }
+    if (shuttingDown) {
+      return;
+    }
+    if (!isSameFileSync(socketPath, socketToken)) {
+      logLine('the socket file is gone or was replaced; exiting so that the session binds a new one');
+      void shutdown(EXIT_FAILURE);
+      return;
+    }
+    if (isRepairing || identityFileIsOursSync()) {
+      return;
+    }
+    isRepairing = true;
+    void (async () => {
+      try {
+        // Leave the name to a live peer that holds it now.
+        if (!(await isNameTaken(runtimeDir, name, socketPath)) && !shuttingDown) {
+          pendingIdentityWrite = publishIdentity();
+          await pendingIdentityWrite;
+          logLine('the identity file was missing and has been written again');
+        }
+      } catch (err) {
+        logLine(`could not restore the identity file: ${errorMessage(err)}`);
+      } finally {
+        isRepairing = false;
+      }
+    })();
+  }, WATCH_INTERVAL_MS);
+
+  await writeJsonLine({
     event: 'ready',
     identity: { name, shortId, socketPath },
     runtimeDir,
     idFile: idFilePath,
     pid: process.pid,
-  });
+    ...(warning === undefined ? {} : { warning }),
+  }).catch(() => {});
 
   // A killed session leaves its socket and identity file; clear those without delaying startup.
   void sweepDeadEndpoints(runtimeDir, { minAgeMs: DEAD_ENDPOINT_MIN_AGE_MS }).catch(() => {});
@@ -323,7 +461,7 @@ async function runList(args: string[]): Promise<number> {
 
   const runtimeDir = await resolveRuntimeDir({ runtimeDir: values['runtime-dir'], namespace: values.namespace });
   const peers = await listPeers(runtimeDir, nonEmpty(values['self-socket']));
-  writeJsonLine({ ok: true, runtimeDir, peers });
+  await writeJsonLine({ ok: true, runtimeDir, peers });
   return EXIT_OK;
 }
 
@@ -361,11 +499,11 @@ async function runSend(args: string[]): Promise<number> {
   const to = nonEmpty(values.to);
   const addressType = values['address-type'] ?? 'name';
   if (!from || !to) {
-    writeJsonLine({ ok: false, code: 'usage', error: 'send requires --from and --to' });
+    await writeJsonLine({ ok: false, code: 'usage', error: 'send requires --from and --to' });
     return EXIT_USAGE;
   }
   if (!isAddressType(addressType)) {
-    writeJsonLine({
+    await writeJsonLine({
       ok: false,
       code: 'usage',
       error: `Unknown address type ${addressType}; use one of: ${ADDRESS_TYPES.join(', ')}`,
@@ -379,18 +517,18 @@ async function runSend(args: string[]): Promise<number> {
   const peers = await listPeers(runtimeDir, nonEmpty(values['self-socket']));
   const peer = peers.find((candidate) => candidate[addressType] === to);
   if (!peer) {
-    writeJsonLine({ ok: false, code: 'no-peer', error: `No live peer with id ${to} to receive message` });
+    await writeJsonLine({ ok: false, code: 'no-peer', error: `No live peer with id ${to} to receive message` });
     return EXIT_OK;
   }
 
   if (message.trim().length === 0) {
-    writeJsonLine({ ok: false, code: 'empty', error: 'Message is empty; nothing was sent' });
+    await writeJsonLine({ ok: false, code: 'empty', error: 'Message is empty; nothing was sent' });
     return EXIT_OK;
   }
 
   const messageLength = Buffer.byteLength(message, 'utf8');
   if (messageLength > MAX_MESSAGE_BYTES) {
-    writeJsonLine({
+    await writeJsonLine({
       ok: false,
       code: 'too-long',
       error: `Message length ${messageLength} bytes > ${MAX_MESSAGE_BYTES} bytes (maximum allowed message size)`,
@@ -399,16 +537,28 @@ async function runSend(args: string[]): Promise<number> {
   }
 
   const frame: TattlerAgentMessage = { id: uuidv7(), from, message };
+  // The peer limits the whole encoded line too, and escapes make it longer
+  // than the text. Say so here, where the reason is known.
+  const frameLength = Buffer.byteLength(serializeAgentMessage(frame), 'utf8');
+  if (frameLength > MAX_PROTOCOL_REQUEST_BYTES) {
+    await writeJsonLine({
+      ok: false,
+      code: 'too-long',
+      error: `Message is too long once encoded: ${frameLength} bytes > ${MAX_PROTOCOL_REQUEST_BYTES} bytes. Quotes, backslashes and line breaks each count twice; shorten the message.`,
+    });
+    return EXIT_OK;
+  }
   try {
     const result = await sendAgentMessage(peer, frame);
-    writeJsonLine({ ok: true, messageIdAck: result.messageIdAck, peer });
+    await writeJsonLine({ ok: true, messageIdAck: result.messageIdAck, peer });
   } catch (sendErr) {
-    writeJsonLine({
+    await writeJsonLine({
       ok: false,
       code: 'send-failed',
       messageId: frame.id,
       peer,
-      error: `Error sending message ${frame.id}: ${errorMessage(sendErr)}`,
+      // The same text a Sandpiper sender reports.
+      error: `Error sending message ${frame.id}: ${String(sendErr)}`,
     });
   }
   return EXIT_OK;
@@ -431,12 +581,14 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
+// A one-shot command exits as soon as its answer is written. Nothing left
+// over, such as a peer that holds a connection open, may keep it running.
 main(process.argv.slice(2)).then(
-  (exitCode) => {
-    process.exitCode = exitCode;
-  },
-  (err) => {
-    writeJsonLine({ ok: false, event: 'fatal', code: 'crash', error: errorMessage(err), message: errorMessage(err) });
-    process.exitCode = EXIT_FAILURE;
+  (exitCode) => process.exit(exitCode),
+  async (err) => {
+    await writeJsonLine({ ok: false, event: 'fatal', code: 'crash', error: errorMessage(err), message: errorMessage(err) }).catch(
+      () => {},
+    );
+    process.exit(EXIT_FAILURE);
   },
 );
