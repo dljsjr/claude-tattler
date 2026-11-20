@@ -132,24 +132,29 @@ function protocolError(message: string, correlatedMessageId: string | undefined)
 }
 
 /**
- * Builds an error reply that fits the sender's reply limit. A long text is
- * cut, and an ID too long to echo is left out: a reply over the limit would
- * reach the sender as a different error.
+ * Builds an error reply that fits the sender's reply limit: a reply over the
+ * limit would reach the sender as a different error. A long text is cut, and
+ * cut further while the reply does not fit. The ID is left out only when the
+ * reply does not fit with any text.
  */
 export function createProtocolError(message: string, correlatedMessageId?: string): TattlerErrorFrame {
-  const fits = (frame: TattlerErrorFrame): boolean =>
-    Buffer.byteLength(JSON.stringify(frame), 'utf8') + 1 <= MAX_PROTOCOL_REPLY_BYTES;
-
-  let text = message.length > MAX_ERROR_MESSAGE_CHARS ? `${message.slice(0, MAX_ERROR_MESSAGE_CHARS)}…` : message;
-  let frame = protocolError(text, correlatedMessageId);
-  if (!fits(frame)) {
-    frame = protocolError(text, undefined);
-  }
-  while (!fits(frame) && text.length > 1) {
-    text = `${text.slice(0, Math.floor(text.length / 2))}…`;
-    frame = protocolError(text, undefined);
-  }
-  return frame;
+  const fitted = (id: string | undefined): TattlerErrorFrame | undefined => {
+    for (let keep = Math.min(message.length, MAX_ERROR_MESSAGE_CHARS); ; keep = Math.floor(keep / 2)) {
+      const text = keep < message.length ? `${message.slice(0, keep)}…` : message;
+      const frame = protocolError(text, id);
+      if (Buffer.byteLength(JSON.stringify(frame), 'utf8') + 1 <= MAX_PROTOCOL_REPLY_BYTES) {
+        return frame;
+      }
+      if (keep === 0) {
+        return undefined;
+      }
+    }
+  };
+  return (
+    (correlatedMessageId === undefined ? undefined : fitted(correlatedMessageId)) ??
+    fitted(undefined) ??
+    protocolError('…', undefined)
+  );
 }
 
 export function serializeFrame(frame: TattlerAckFrame | TattlerErrorFrame): string {

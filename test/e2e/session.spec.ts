@@ -34,7 +34,8 @@ const LIST = 'mcp__tattler__list_peers';
 function deliveries(session: ClaudeSession, needle: string): number {
   return session
     .transcript()
-    .filter((row) => row.type !== 'api-request-blob')
+    // Not the logged request, and not the model's own answer, which may quote the envelope.
+    .filter((row) => row.type !== 'api-request-blob' && row.type !== 'assistant')
     // A note appended while idle is stored once as a held copy, which is not sent.
     .filter((row) => (row.attachment as { heldContent?: unknown } | undefined)?.heldContent === undefined)
     .map((row) => JSON.stringify(row))

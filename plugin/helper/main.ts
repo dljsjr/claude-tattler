@@ -593,9 +593,10 @@ async function main(argv: string[]): Promise<number> {
 main(process.argv.slice(2)).then(
   (exitCode) => process.exit(exitCode),
   async (err) => {
-    await writeJsonLine({ ok: false, event: 'fatal', code: 'crash', error: errorMessage(err), message: errorMessage(err) }).catch(
-      () => {},
-    );
-    process.exit(EXIT_FAILURE);
+    // An unknown option or an extra argument is wrong usage, like a missing one.
+    const isUsage = String((err as { code?: unknown } | null)?.code).startsWith('ERR_PARSE_ARGS_');
+    const code = isUsage ? 'usage' : 'crash';
+    await writeJsonLine({ ok: false, event: 'fatal', code, error: errorMessage(err), message: errorMessage(err) }).catch(() => {});
+    process.exit(isUsage ? EXIT_USAGE : EXIT_FAILURE);
   },
 );

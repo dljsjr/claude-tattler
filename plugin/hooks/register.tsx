@@ -76,16 +76,16 @@ export const register: Register = (on, options) => {
   // them as a note instead: see `startMainTurn`.
   on('prompt.submit', async ($, e, next) => {
     const isOwn = e.origin.kind === 'plugin' && e.origin.name === $.plugin.name
-    const batch = e.command === undefined && e.turnId === undefined && !isOwn ? takeBatchForPrompt(state) : undefined
-    if (!batch) {
+    const taken = e.command === undefined && e.turnId === undefined && !isOwn ? takeBatchForPrompt(state) : undefined
+    if (!taken) {
       return next(e)
     }
     try {
-      const entered = await next({ ...e, context: [...(e.context ?? []), batch.text] })
-      settlePromptBatch($, state, batch, entered)
+      const entered = await next({ ...e, context: [...(e.context ?? []), taken.batch.text] })
+      settlePromptBatch($, state, taken, entered)
       return entered
     } catch (error) {
-      settlePromptBatch($, state, batch, { drop: String(error) })
+      settlePromptBatch($, state, taken, { drop: String(error) })
       throw error
     }
   })

@@ -38,7 +38,7 @@ Errors the model can get:
 | `Tattler is not connected, so nothing was sent or listed. Reason: <reason>.` | The helper process is not running. |
 | `send_peer_message failed: <reason>` | The helper could not be run. |
 
-`list_peers` can answer with the last two as well, and with `list_peers failed: <reason>`.
+`list_peers` can answer with the not-connected text as well, and with `list_peers failed: <reason>`.
 
 ### `tattler_receive`
 
@@ -64,7 +64,7 @@ The model reads peer messages in the format Sandpiper uses:
 | Command | Effect |
 | --- | --- |
 | `/tattler` | Shows the session's name, short ID, socket, runtime directory, pending message count, and live peers. |
-| `/tattler name <new-name>` | Renames the session. The helper restarts under the new name. The name is kept for this session and carried across `/clear`. |
+| `/tattler name <new-name>` | Renames the session. The helper restarts under the new name. The name is kept for this session and carried across `/clear`. If the name cannot be used, the session keeps the name it had. |
 
 The model does not read the command's output.
 
@@ -129,7 +129,7 @@ The plugin keeps two kinds of entry in its Claude Code plugin store:
 | `name:<session id>` | A name the person chose for the session. The default name is not stored. The newest 200 are kept. |
 | `inbox:<session id>` | Messages not yet delivered. Removed when the inbox is empty. The newest 50 inboxes of other sessions are kept. |
 
-An inbox holds at most 200 messages. When one more arrives, the oldest pending message is dropped.
+An inbox holds at most 200 messages that wait for a delivery. When one more arrives, the oldest waiting message is dropped. Messages that are in a note which no turn has carried yet are stored too, and do not count toward the 200.
 
 ## Helper commands
 
@@ -151,7 +151,7 @@ An inbox holds at most 200 messages. When one more arrives, the oldest pending m
 
 `listen` stops on `SIGTERM`, `SIGINT` or `SIGHUP`, when the process that started it is gone, when the process named in `CLAUDE_PID` is gone, when its socket file is removed, or when another live peer took its name. The last two exit with code 1.
 
-A command that fails before it can answer prints `{"ok":false,"event":"fatal","code":"crash","error":…}` and exits with code 1. Wrong usage exits with code 2.
+A command that fails before it can answer prints `{"ok":false,"event":"fatal","code":"crash","error":…}` and exits with code 1. Wrong usage, such as an unknown option or a missing one, exits with code 2.
 
 ## Wire protocol
 
@@ -167,4 +167,4 @@ Limits: a message is at most 4096 bytes of UTF-8, a request line 6144 bytes, a r
 
 The helper acknowledges a frame when the message has left for the session. If the session has stopped reading, it answers with `tattler.error.v0` and `The session did not take the message: <reason>`.
 
-The helper answers any other format, including the Chorus formats, with `tattler.error.v0` and the message `Unsupported incoming protocol frame format [<format>]`. An error message longer than 400 characters is cut, and an ID too long to fit the reply limit is not echoed.
+The helper answers any other format, including the Chorus formats, with `tattler.error.v0` and the message `Unsupported incoming protocol frame format [<format>]`. An error message longer than 400 characters is cut, and cut further while the reply would be over the limit. The ID is left out only when the reply cannot fit with it.

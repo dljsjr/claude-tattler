@@ -52,7 +52,11 @@ export const HEALTHY_UPTIME_MS = 30_000
 export const WAKE_RETRY_AFTER_MS = 15_000
 /** One delivery holds at most this much text. The rest stays pending for the next one. */
 export const MAX_BATCH_CHARS = 48_000
-/** The inbox keeps at most this many undelivered messages. The oldest pending one is dropped first. */
+/**
+ * The inbox keeps at most this many messages that wait for a delivery, and
+ * hands at most about this many to notes that no turn has carried yet. When
+ * one more arrives, the oldest waiting message is dropped.
+ */
 export const MAX_INBOX_MESSAGES = 200
 export const MAX_STORED_NAMES = 200
 export const MAX_STORED_INBOXES = 50
@@ -83,6 +87,12 @@ export interface Settings {
 
 interface Timer {
   cancel(): void
+}
+
+/** A batch that is in the conversation as a note, and that note's id. */
+interface NotedBatch {
+  readonly batch: InboxBatch
+  readonly noteId: string
 }
 
 export interface TattlerState {
@@ -118,9 +128,11 @@ export interface TattlerState {
   isStopped: boolean
   isCueSent: boolean
   /** Batches handed to the engine as notes while idle, not yet carried by a turn. */
-  readonly notedBatches: InboxBatch[]
-  /** Batches appended as a note when a turn started, each with its note's id, until that turn ends. */
-  readonly ridingBatches: Array<{ readonly batch: InboxBatch; readonly noteId: string }>
+  readonly notedBatches: NotedBatch[]
+  /** Batches whose note was appended while a turn ran, until that turn's end shows whether a request carried it. */
+  readonly ridingBatches: NotedBatch[]
+  /** Goes up when `/clear` or an in-process resume changes the session. Work that waited across it stops. */
+  sessionEpoch: number
   /** Batches returned by tattler_receive, by tool call, until the result is known to have landed. */
   readonly receivedBatches: Map<string, InboxBatch>
   /** A prompt that starts a turn for the noted batches is on its way. */
@@ -163,6 +175,7 @@ export function createState(options: PluginOptions): TattlerState {
     isCueSent: false,
     notedBatches: [],
     ridingBatches: [],
+    sessionEpoch: 0,
     receivedBatches: new Map(),
     isWakePending: false,
     wakeTimer: undefined,
@@ -272,6 +285,10 @@ function takeBatch(state: TattlerState): InboxBatch | undefined {
   const batch = state.inbox.reserveBatch(MAX_BATCH_CHARS)
   if (batch) {
     state.inbox.markBatchHandedToTurn(batch.batchId)
+    if (state.inbox.counts().pending === 0) {
+      // Nothing waits any more, so the next arrival starts a new pending period with its own cue.
+      state.isCueSent = false
+    }
   }
   return batch
 }
@@ -333,6 +350,21 @@ function clearWakePending(state: TattlerState): void {
 }
 
 /**
+ * The prompt entered. If no turn follows, allow another prompt later. Until
+ * the prompt has entered, no second one is sent: it is still on its way.
+ */
+function armWakeRetry($: EngineInterface, state: TattlerState): void {
+  if (!state.isWakePending || state.mainTurnId !== undefined) {
+    return
+  }
+  state.wakeTimer?.cancel()
+  state.wakeTimer = $.clock.after(WAKE_RETRY_AFTER_MS, () => {
+    state.wakeTimer = undefined
+    state.isWakePending = false
+  })
+}
+
+/**
  * Starts a turn for notes that no turn has carried yet. One prompt is enough
  * for every note waiting, so a second call while one is on its way does
  * nothing.
@@ -342,17 +374,11 @@ export function wakeForNotes($: EngineInterface, state: TattlerState): void {
     return
   }
   state.isWakePending = true
-  // If the prompt is accepted but no turn follows, allow another one later.
-  state.wakeTimer?.cancel()
-  state.wakeTimer = $.clock.after(WAKE_RETRY_AFTER_MS, () => {
-    state.wakeTimer = undefined
-    state.isWakePending = false
-  })
-  const senders = state.notedBatches.flatMap((batch) => batch.items.map((item) => item.message.from))
+  const senders = state.notedBatches.flatMap((noted) => noted.batch.items.map((item) => item.message.from))
   wake(
     $,
     wakeText(senders),
-    () => {},
+    () => armWakeRetry($, state),
     (why) => {
       clearWakePending(state)
       debug($, `${why}; the noted messages ride on the next turn`)
@@ -373,16 +399,28 @@ export function flushWhenIdle($: EngineInterface, state: TattlerState): void {
   if (state.mainTurnId !== undefined || state.isStopped) {
     return
   }
+  if (state.inbox.counts().handedToTurn >= MAX_INBOX_MESSAGES) {
+    // Enough notes wait for a turn already. The rest stays pending, where the inbox bound applies.
+    return
+  }
   const batch = takeBatch(state)
   if (!batch) {
     return
   }
+  const epoch = state.sessionEpoch
   void appendBatchNote($, batch).then((noteId) => {
-    if (noteId !== undefined) {
-      state.notedBatches.push(batch)
-      wakeForNotes($, state)
-    } else {
+    if (epoch !== state.sessionEpoch) {
+      // The session changed while the note was on its way. The batch is the old session's.
+      return
+    }
+    if (noteId === undefined) {
       wakeWithBatch($, state, batch)
+    } else if (state.mainTurnId !== undefined) {
+      // A turn started first. Its end checks whether a request carried the note.
+      state.ridingBatches.push({ batch, noteId })
+    } else {
+      state.notedBatches.push({ batch, noteId })
+      wakeForNotes($, state)
     }
   })
 }
@@ -406,7 +444,7 @@ export function onPeerMessage($: EngineInterface, state: TattlerState, message: 
   if (!state.inbox.enqueue(message).accepted) {
     return
   }
-  while (state.inbox.counts().total > MAX_INBOX_MESSAGES) {
+  while (state.inbox.counts().pending > MAX_INBOX_MESSAGES) {
     const dropped = state.inbox.dropOldestPending()
     if (!dropped) {
       break
@@ -439,15 +477,19 @@ export async function startMainTurn($: EngineInterface, state: TattlerState, tur
   state.mainTurnId = turnId
   state.isStopped = false
   clearWakePending(state)
-  for (const batch of state.notedBatches.splice(0)) {
-    deliverBatch($, state, batch)
+  for (const noted of state.notedBatches.splice(0)) {
+    deliverBatch($, state, noted.batch)
   }
 
   const batch = takeBatch(state)
   if (!batch) {
     return
   }
+  const epoch = state.sessionEpoch
   const noteId = await appendBatchNote($, batch)
+  if (epoch !== state.sessionEpoch) {
+    return
+  }
   if (noteId === undefined) {
     releaseBatch($, state, batch, 'the note was refused')
   } else {
@@ -475,23 +517,36 @@ export async function endMainTurn(
     state.receivedBatches.delete(toolUseId)
     releaseBatch($, state, batch, 'its tattler_receive result did not land')
   }
-  // A note appended as the turn started was read if a later request carried
-  // it. If the turn made no later request, the note still waits: it rides
-  // the next turn, like a note appended while idle.
+  // A note appended while the turn ran was read if a later request carried
+  // it. If none did, the note still waits: it rides the next turn, like a
+  // note appended while idle.
+  const epoch = state.sessionEpoch
   for (const riding of state.ridingBatches.splice(0)) {
-    if (await wasNoteCarried($, riding.noteId)) {
+    const isCarried = await wasNoteCarried($, riding.noteId)
+    if (epoch !== state.sessionEpoch) {
+      return
+    }
+    if (isCarried) {
       deliverBatch($, state, riding.batch)
+    } else if (state.mainTurnId !== undefined) {
+      // Another turn started while this one was being settled. Its end asks again.
+      state.ridingBatches.push(riding)
     } else {
       debug($, `turn ${turnId} did not carry the note of batch ${riding.batch.batchId}; it rides on the next turn`)
-      state.notedBatches.push(riding.batch)
+      state.notedBatches.push(riding)
     }
   }
   if (state.mainTurnId !== undefined) {
-    // Another turn started while this one was being settled. It took the notes.
     return
   }
   flushWhenIdle($, state)
   wakeForNotes($, state)
+}
+
+/** A batch that rides on a prompt, and the session it was taken in. */
+export interface PromptBatch {
+  readonly batch: InboxBatch
+  readonly epoch: number
 }
 
 /**
@@ -500,23 +555,35 @@ export async function endMainTurn(
  * once it knows what entered. Returns undefined while a turn runs, or when
  * nothing is pending.
  */
-export function takeBatchForPrompt(state: TattlerState): InboxBatch | undefined {
-  return state.mainTurnId === undefined ? takeBatch(state) : undefined
+export function takeBatchForPrompt(state: TattlerState): PromptBatch | undefined {
+  const batch = state.mainTurnId === undefined ? takeBatch(state) : undefined
+  return batch ? { batch, epoch: state.sessionEpoch } : undefined
 }
 
-/** `entered` is what the prompt's chain answered: a drop, or the context that reached the engine. */
+/**
+ * `entered` is what the prompt's chain answered: a drop, or the context that
+ * reached the engine. The answer comes when the prompt's turn has started, so
+ * a batch that is given back then waits in a running turn and gets a cue.
+ */
 export function settlePromptBatch(
   $: EngineInterface,
   state: TattlerState,
-  batch: InboxBatch,
+  taken: PromptBatch,
   entered: { readonly drop?: string | undefined; readonly context?: readonly string[] | undefined },
 ): void {
-  if (entered.drop !== undefined) {
-    releaseBatch($, state, batch, `the prompt it rode on did not enter (${entered.drop})`)
-  } else if (entered.context?.includes(batch.text) !== true) {
-    releaseBatch($, state, batch, 'the prompt entered without it')
-  } else {
+  if (taken.epoch !== state.sessionEpoch) {
+    return
+  }
+  const { batch } = taken
+  if (entered.drop === undefined && entered.context?.includes(batch.text) === true) {
     deliverBatch($, state, batch)
+    return
+  }
+  const why =
+    entered.drop === undefined ? 'the prompt entered without it' : `the prompt it rode on did not enter (${entered.drop})`
+  releaseBatch($, state, batch, why)
+  if (state.mainTurnId !== undefined && !state.isCueSent) {
+    sendCue($, state)
   }
 }
 
@@ -571,7 +638,10 @@ function onHelperReady(
   state.lastWarning = undefined
   state.hasGivenUp = false
   state.isStarting = false
-  state.chosenName = isDefaultName(state, ready) ? undefined : ready.name
+  if (!isDefaultName(state, ready)) {
+    state.chosenName = ready.name
+  }
+  // Under the default name, a name the person chose stays wanted: a later start takes it when it is free.
   state.startup?.resolve()
   updateStatus($, state)
   debug($, `listening as ${ready.name} [shortId: ${ready.shortId}] in ${runtimeDir}`)
@@ -626,6 +696,7 @@ async function loadSession(
     return false
   }
   if (typeof storedName === 'string' && storedName.trim() !== '') {
+    state.chosenName = storedName
     return { name: storedName }
   }
   // A name chosen in the session that `/clear` ended moves to the new one.
@@ -821,6 +892,7 @@ export function endSession($: EngineInterface, state: TattlerState, reason: stri
     state.isCueSent = false
     state.isStopped = false
     state.mainTurnId = undefined
+    state.sessionEpoch++
   }
   updateStatus($, state)
 }
@@ -961,6 +1033,7 @@ async function rename($: EngineInterface, state: TattlerState, requested: string
     return 'Usage: /tattler name <new-name>  (the name must not be empty or hold control characters)'
   }
   const sessionId = await $.session.id()
+  const previous = state.chosenName
   state.chosenName = name
   try {
     await $.store.set(nameKey(sessionId), name)
@@ -973,18 +1046,28 @@ async function rename($: EngineInterface, state: TattlerState, requested: string
   if (!state.identity) {
     return `The name is set to ${name}, but the helper is not connected yet. Run /tattler to check.`
   }
-  const connectedAs = `connected as ${state.identity.name} [shortId: ${state.identity.shortId}]`
   if (state.lastWarning === undefined) {
-    return `Now ${connectedAs}`
+    return `Now connected as ${state.identity.name} [shortId: ${state.identity.shortId}]`
   }
-  // The helper could not take the name. Do not keep it for the next start.
-  state.chosenName = undefined
+  // The helper could not take the name. The session goes back to the name it wanted before.
+  const warning = state.lastWarning
+  state.chosenName = previous
   try {
-    await $.store.delete(nameKey(sessionId))
+    if (previous === undefined) {
+      await $.store.delete(nameKey(sessionId))
+    } else {
+      await $.store.set(nameKey(sessionId), previous)
+    }
   } catch (error) {
-    debug($, `could not remove the stored name: ${errorText(error)}`)
+    debug($, `could not restore the stored name: ${errorText(error)}`)
   }
-  return `${state.lastWarning} Still ${connectedAs}.`
+  if (previous !== undefined) {
+    beginHelper($, state, sessionId)
+    await waitForStartup($, state, TOOL_READY_WAIT_MS)
+  }
+  return state.identity
+    ? `${warning} Still connected as ${state.identity.name} [shortId: ${state.identity.shortId}].`
+    : `${warning} The helper is not connected yet. Run /tattler to check.`
 }
 
 export async function tattlerCommand($: EngineInterface, state: TattlerState, args: string): Promise<string> {

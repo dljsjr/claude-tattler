@@ -85,6 +85,33 @@ describe('wire serialization', () => {
     const correlated = JSON.parse(serializeFrame(createProtocolError('boom', 'm2')));
     expect(correlated.error.correlatedMessageId).toBe('m2');
   });
+
+  test('an error reply always fits the reply limit of 2048 bytes', () => {
+    const size = (frame: ReturnType<typeof createProtocolError>): number => Buffer.byteLength(serializeFrame(frame), 'utf8');
+
+    // A long text is cut at 400 characters.
+    const long = createProtocolError('x'.repeat(5_000), 'm1');
+    expect(long.error.message).toBe(`${'x'.repeat(400)}…`);
+    expect(long.error.correlatedMessageId).toBe('m1');
+
+    // A text that takes six bytes a character in JSON is cut further. The ID stays.
+    const control = createProtocolError('\u0001'.repeat(1_000), 'm1');
+    expect(size(control)).toBeLessThanOrEqual(2_048);
+    expect(control.error.correlatedMessageId).toBe('m1');
+    expect(control.error.message).toBe(`${'\u0001'.repeat(200)}…`);
+
+    // An ID that fits beside a shorter text is kept, with the text cut to make room.
+    const wideId = createProtocolError('y'.repeat(400), 'i'.repeat(1_700));
+    expect(size(wideId)).toBeLessThanOrEqual(2_048);
+    expect(wideId.error.correlatedMessageId).toBe('i'.repeat(1_700));
+    expect(wideId.error.message.length).toBeLessThan(400);
+
+    // An ID that cannot fit at all is left out, and the text is whole again.
+    const hugeId = createProtocolError('boom', 'i'.repeat(3_000));
+    expect(size(hugeId)).toBeLessThanOrEqual(2_048);
+    expect('correlatedMessageId' in hugeId.error).toBe(false);
+    expect(hugeId.error.message).toBe('boom');
+  });
 });
 
 describe('parseIncomingAgentMessage', () => {

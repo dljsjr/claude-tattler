@@ -499,6 +499,15 @@ for (const runtime of RUNTIMES) {
         expect(badType.status).toBe(2);
         expect(badType.json).toMatchObject({ ok: false, code: 'usage' });
         expect((await runCli(runtime, ['frobnicate'])).status).toBe(2);
+
+        // An unknown option and an extra argument are wrong usage too, for every command.
+        const unknown = await runCli(runtime, ['list', '--bogus', '--runtime-dir', runtimeDir]);
+        expect(unknown.status).toBe(2);
+        expect(unknown.json).toMatchObject({ ok: false, code: 'usage', error: "Unknown option '--bogus'" });
+        const extra = await runCli(runtime, ['send', 'extra', '--from', 'a', '--to', 'bob', '--runtime-dir', runtimeDir], 'x');
+        expect(extra.status).toBe(2);
+        expect(extra.json).toMatchObject({ ok: false, code: 'usage' });
+        expect((await runCli(runtime, ['listen', '--bogus', '--runtime-dir', runtimeDir])).status).toBe(2);
       });
     });
   });

@@ -140,8 +140,11 @@ function world(on: On, options: WorldOptions = {}) {
     refuseWrites: undefined as string | undefined,
     /** What the engine decides about a tool call before the mod has its say. */
     verdict: 'ask' as 'allow' | 'ask' | 'deny',
-    /** Whether a note appended as a turn started was carried by a later request of that turn. */
-    isNoteCarried: true,
+    /**
+     * Whether a request of the turn carried a note that was appended while the
+     * turn ran. With 'gone', the engine no longer knows the note.
+     */
+    isNoteCarried: true as boolean | 'gone',
   }
   const store = memoryStore(on, options.store ?? {}, state)
   const session = mock.session(on)
@@ -158,8 +161,14 @@ function world(on: On, options: WorldOptions = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: state.sessionId }))
-  // The mod asks what follows a note: rows, once a request has carried it.
-  on('session.messages', () => ({ value: state.isNoteCarried ? [{ role: 'assistant' as const, text: 'ok', toolUses: [] }] : [] }))
+  // The mod asks what follows one of its batch notes: rows, once a request has carried the note.
+  on('session.messages', (_, e) => {
+    const isBatchNote = session.appended().some((row) => row.door === 'note' && row.uuid === e.after)
+    if (!isBatchNote || state.isNoteCarried === 'gone') {
+      return { value: { deny: 'no such row' } }
+    }
+    return { value: state.isNoteCarried ? [{ role: 'assistant' as const, text: 'ok', toolUses: [] }] : [] }
+  })
   on('session.machine', () => ({
     value: {
       sysname: 'Darwin',
@@ -462,13 +471,13 @@ describe('delivery to an idle session', () => {
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
   })
 
-  test('a note that is accepted after a turn started gets a prompt when that turn ends', {
+  test('a prompt that is still on its way is not sent a second time', {
     plugins: [
       {
-        name: 'slow-notes',
+        name: 'slow-prompts',
         register(on) {
-          on('session.append', { door: 'note' }, async ($, e, next) => {
-            await $.clock.sleep(100)
+          on('prompt.submit', async ($, e, next) => {
+            await $.clock.sleep(20_000)
             return next(e)
           })
         },
@@ -477,22 +486,95 @@ describe('delivery to an idle session', () => {
   }, async ($, on) => {
     const w = world(on)
     await start($, w)
-    w.helper.message('m1', 'piper', 'slow')
+    w.helper.message('m1', 'piper', 'one')
     await w.clock.settle()
-    // The person's own turn starts before the note is in.
-    await $.turn.start({ text: 'mine', turnId: 't1' })
-    await w.clock.advance(100)
-    expect(batches(w)).toHaveLength(1)
+    await w.clock.advance(16_000)
+    w.helper.message('m2', 'robin', 'two')
+    await w.clock.settle()
+    expect(batches(w)).toHaveLength(2)
     expect(w.prompts).toEqual([])
 
-    await $.turn.complete(turnDone('t1'))
-    await w.clock.settle()
+    // The one prompt enters after 20 seconds. Its turn carries both notes.
+    await w.clock.advance(4_000)
     expect(w.prompts.map((prompt) => prompt.text)).toEqual([wakeOf(1, 'piper')])
-    expect(batches(w)).toHaveLength(1)
-
-    await $.turn.start({ text: 'wake', turnId: 't2' })
-    await w.clock.settle()
+    await $.turn.start({ text: 'wake', turnId: 't1' })
+    await $.turn.complete(turnDone('t1'))
+    await w.clock.advance(30_000)
+    expect(w.prompts).toHaveLength(1)
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
+  })
+
+  describe('a note that is accepted after a turn started', () => {
+    const slowNotes = {
+      plugins: [
+        {
+          name: 'slow-notes',
+          register(on: On) {
+            on('session.append', { door: 'note' }, async ($, e, next) => {
+              await $.clock.sleep(100)
+              return next(e)
+            })
+          },
+        },
+      ],
+    }
+
+    /** A message arrives while idle, and the person's own turn starts before its note is in. */
+    async function lateNote($: TestEngine, w: World): Promise<void> {
+      await start($, w)
+      w.helper.message('m1', 'piper', 'slow')
+      await w.clock.settle()
+      await $.turn.start({ text: 'mine', turnId: 't1' })
+      await w.clock.advance(100)
+      expect(batches(w)).toHaveLength(1)
+      expect(w.prompts).toEqual([])
+    }
+
+    test('is delivered by that turn when one of its requests carried it', slowNotes, async ($, on) => {
+      const w = world(on)
+      await lateNote($, w)
+      await $.turn.complete(turnDone('t1'))
+      await w.clock.settle()
+      expect(w.prompts).toEqual([])
+      expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
+    })
+
+    test('gets a prompt when that turn ends without carrying it', slowNotes, async ($, on) => {
+      const w = world(on)
+      w.state.isNoteCarried = false
+      await lateNote($, w)
+      await $.turn.complete(turnDone('t1'))
+      await w.clock.settle()
+      expect(w.prompts.map((prompt) => prompt.text)).toEqual([wakeOf(1, 'piper')])
+      expect(batches(w)).toHaveLength(1)
+
+      await $.turn.start({ text: 'wake', turnId: 't2' })
+      await w.clock.settle()
+      expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
+    })
+
+    test('does nothing in the session that /clear started meanwhile', slowNotes, async ($, on) => {
+      const w = world(on)
+      await start($, w)
+      w.helper.message('m1', 'piper', 'for the old session')
+      await w.clock.settle()
+      expect(batches(w)).toEqual([])
+
+      await $.session.end({ reason: 'clear', sessionId: SESSION, resume: { id: SESSION } })
+      w.state.sessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+      await $.classic.SessionStart({ source: 'clear' })
+      await w.clock.settle()
+      w.helper.ready({ name: 'claude:aaaaaaaa', shortId: 'aaaaaaaa', socketPath: '/run/sandpiper/aaaaaaaa.sock' })
+      await w.clock.settle()
+
+      // The note is accepted now. The new session gets no prompt for it and holds no batch of the old one.
+      await w.clock.advance(100)
+      expect(batches(w)).toHaveLength(1)
+      expect(w.prompts).toEqual([])
+      expect(w.statuses.at(-1)).toBeUndefined()
+      expect(w.store.get(`inbox:${SESSION}`)).toMatchObject({ items: [{ message: { id: 'm1' } }] })
+      expect(w.store.has('inbox:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')).toBe(false)
+    })
   })
 
   test('when another plugin refuses notes, the batch itself is the prompt', {
@@ -701,6 +783,35 @@ describe('delivery to a busy session', () => {
     expect(w.statuses.at(-1)).toBe('200 pending for claude:11111111')
     expect(await receive($, 'toolu_1')).toStartWith('<tattler_inbox pending="200" visibility="hidden">\n  <message from="piper" id="m3">')
   })
+
+  test('a message that arrives while 200 others are on their way to a turn is kept', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    for (let index = 0; index < 200; index++) w.helper.message(`m${index}`, 'piper', 'tiny')
+    await w.clock.settle()
+    await $.turn.complete(turnDone('t1'))
+    await w.clock.settle()
+    // All 200 are in one note, and the prompt for it is on its way.
+    expect(batches(w)).toHaveLength(1)
+    expect(w.prompts).toHaveLength(1)
+
+    w.helper.message('m200', 'robin', 'newest')
+    w.helper.message('m201', 'robin', 'newer still')
+    await w.clock.settle()
+    expect(w.logs.filter((line) => line.includes('the inbox is full'))).toEqual([])
+    // No more notes pile up while that many wait for a turn.
+    expect(batches(w)).toHaveLength(1)
+
+    await $.turn.start({ text: 'wake', turnId: 't2' })
+    await w.clock.settle()
+    expect(batches(w)[1]).toBe(
+      batchOf({ id: 'm200', from: 'robin', message: 'newest' }, { id: 'm201', from: 'robin', message: 'newer still' }),
+    )
+    await $.turn.complete(turnDone('t2'))
+    await w.clock.settle()
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
+  })
 })
 
 describe('delivery around interrupts and turn starts', () => {
@@ -761,27 +872,41 @@ describe('delivery around interrupts and turn starts', () => {
     expect(w.prompts).toEqual([{ text: 'allowed', origin: 'composer', context: [batch] }])
   })
 
-  test('a prompt that enters without the context gives the batch back, and the turn takes it as a note', {
+  test('a prompt that enters without the context gives the batch back, with a cue for the turn it started', {
     plugins: [
       {
         name: 'no-context',
         tier: 'append',
         register(on) {
-          on('prompt.submit', ($, e, next) => next({ text: e.text, wait: e.wait, origin: e.origin }))
+          on('prompt.submit', async ($, e, next) => {
+            const entered = await next({ text: e.text, wait: e.wait, origin: e.origin })
+            // The engine answers a prompt's chain once the prompt's turn has started.
+            await $.clock.sleep(100)
+            return entered
+          })
         },
       },
     ],
   }, async ($, on) => {
     const w = world(on)
     const batch = await interruptedWithPending($, w)
-    await $.prompt.submit(userPrompt('stripped'))
-    await w.clock.settle()
-    expect(w.prompts).toEqual([{ text: 'stripped', origin: 'composer', context: undefined }])
-    expect(w.store.has(`inbox:${SESSION}`)).toBe(true)
+    expect(cues(w)).toHaveLength(1)
 
+    const submitted = $.prompt.submit(userPrompt('stripped'))
+    await w.clock.settle()
     await $.turn.start({ text: 'stripped', turnId: 't2' })
     await w.clock.settle()
-    expect(batches(w)).toEqual([batch])
+    // The batch is still with the prompt, so the turn has nothing to take.
+    expect(batches(w)).toEqual([])
+    await w.clock.advance(100)
+    await submitted
+    await w.clock.settle()
+    expect(w.prompts).toEqual([{ text: 'stripped', origin: 'composer', context: undefined }])
+
+    // The messages wait in a running turn again: the model is told, and can receive them.
+    expect(cues(w)).toHaveLength(2)
+    expect(cues(w)[1]).toContain('(2 pending, from: piper, robin)')
+    expect(await receive($, 'toolu_1')).toBe(batch)
   })
 
   test('a turn that starts without a prompt takes the pending messages as a note', async ($, on) => {
@@ -824,6 +949,82 @@ describe('delivery around interrupts and turn starts', () => {
     // The turn that the prompt starts carries the waiting note. No second note is needed.
     await $.turn.start({ text: 'wake', turnId: 't3' })
     await w.clock.settle()
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
+    expect(batches(w)).toHaveLength(1)
+  })
+
+  test('a note the engine no longer knows counts as not carried', async ($, on) => {
+    const w = world(on)
+    await interruptedWithPending($, w)
+    w.state.isNoteCarried = 'gone'
+    await $.turn.start({ text: '', turnId: 't2' })
+    await w.clock.settle()
+    await $.turn.complete(turnDone('t2'))
+    await w.clock.settle()
+    // One prompt too many is the worst case. The messages are not marked delivered unseen.
+    expect(w.prompts.filter((prompt) => prompt.origin === 'plugin')).toHaveLength(1)
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(true)
+  })
+
+  test('a message that arrives after a turn took the pending ones gets a cue of its own', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    w.helper.message('m1', 'piper', 'held')
+    await w.clock.settle()
+    expect(cues(w)).toHaveLength(1)
+    await $.turn.complete(turnDone('t1', 'aborted'))
+    await w.clock.settle()
+
+    await $.prompt.submit({ ...userPrompt('/review'), command: { name: 'review', args: '' } })
+    await $.turn.start({ text: '', turnId: 't2' })
+    await w.clock.settle()
+    expect(batches(w)).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'held' })])
+
+    w.helper.message('m2', 'robin', 'new')
+    await w.clock.settle()
+    expect(cues(w)).toHaveLength(2)
+    expect(cues(w)[1]).toContain('(1 pending, from: robin)')
+    expect(await receive($, 'toolu_1')).toBe(batchOf({ id: 'm2', from: 'robin', message: 'new' }))
+  })
+
+  test('a turn that starts while the last one is being settled answers for its note', {
+    plugins: [
+      {
+        name: 'slow-messages',
+        register(on) {
+          on('session.messages', async ($, e, next) => {
+            await $.clock.sleep(100)
+            return next(e)
+          })
+        },
+      },
+    ],
+  }, async ($, on) => {
+    const w = world(on)
+    await interruptedWithPending($, w)
+    w.state.isNoteCarried = false
+    await $.turn.start({ text: '', turnId: 't2' })
+    await w.clock.settle()
+    expect(batches(w)).toHaveLength(1)
+
+    // t3 starts while the end of t2 still asks whether a request carried the note.
+    const ended = $.turn.complete(turnDone('t2'))
+    await w.clock.settle()
+    await $.turn.start({ text: 'typed', turnId: 't3' })
+    await w.clock.advance(100)
+    await ended
+    await w.clock.settle()
+    expect(w.prompts.filter((prompt) => prompt.origin === 'plugin')).toEqual([])
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(true)
+
+    // t3's first request carried the waiting note. Its end sees that: no prompt, nothing left.
+    w.state.isNoteCarried = true
+    const ended3 = $.turn.complete(turnDone('t3'))
+    await w.clock.advance(100)
+    await ended3
+    await w.clock.settle()
+    expect(w.prompts.filter((prompt) => prompt.origin === 'plugin')).toEqual([])
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
     expect(batches(w)).toHaveLength(1)
   })
@@ -1158,6 +1359,20 @@ describe('session changes', () => {
     expect(w.helper.children).toHaveLength(2)
   })
 
+  test('a chosen name that another peer holds for now is still asked for after /clear', async ($, on) => {
+    const w = world(on, { store: { [`name:${SESSION}`]: 'reviewer' } })
+    await start($, w, { ready: false })
+    const warning = 'The name "reviewer" belongs to another live peer, so this session is claude:11111111.'
+    w.helper.line({ event: 'ready', identity: SELF, runtimeDir: '/run/sandpiper', warning })
+    await w.clock.settle()
+
+    await $.session.end({ reason: 'clear', sessionId: SESSION, resume: { id: SESSION } })
+    w.state.sessionId = NEXT
+    await $.classic.SessionStart({ source: 'clear' })
+    await w.clock.settle()
+    expect(w.helper.children[1]?.argv).toContain('--name=reviewer')
+  })
+
   test('the end of the session stops the helper', async ($, on) => {
     const w = world(on)
     await start($, w)
@@ -1205,6 +1420,40 @@ describe('/tattler', () => {
     await w.clock.settle()
     expect((await renamed).text).toBe('Now connected as code reviewer [shortId: 11111111]')
     expect(w.store.get(`name:${SESSION}`)).toBe('code reviewer')
+  })
+
+  test('a rename that the helper refuses gives the session its old name back', async ($, on) => {
+    const w = world(on, { store: { [`name:${SESSION}`]: 'alice' } })
+    await start($, w, { ready: false })
+    w.helper.ready({ ...SELF, name: 'alice' })
+    await w.clock.settle()
+
+    const renamed = $.command.run(run('name bob'))
+    await w.clock.settle()
+    expect(w.helper.children[1]?.argv).toContain('--name=bob')
+    const warning = 'The name "bob" belongs to another live peer, so this session is claude:11111111.'
+    w.helper.line({ event: 'ready', identity: SELF, runtimeDir: '/run/sandpiper', warning })
+    await w.clock.settle()
+
+    // The helper is started once more, under the name the session had.
+    expect(w.helper.children[2]?.argv).toContain('--name=alice')
+    w.helper.ready({ ...SELF, name: 'alice' })
+    await w.clock.settle()
+    expect((await renamed).text).toBe(`${warning} Still connected as alice [shortId: 11111111].`)
+    expect(w.store.get(`name:${SESSION}`)).toBe('alice')
+  })
+
+  test('a refused rename of a session with the default name leaves no stored name', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    const renamed = $.command.run(run('name bob'))
+    await w.clock.settle()
+    const warning = 'The name "bob" belongs to another live peer, so this session is claude:11111111.'
+    w.helper.line({ event: 'ready', identity: SELF, runtimeDir: '/run/sandpiper', warning })
+    await w.clock.settle()
+    expect((await renamed).text).toBe(`${warning} Still connected as claude:11111111 [shortId: 11111111].`)
+    expect(w.helper.children).toHaveLength(2)
+    expect(w.store.has(`name:${SESSION}`)).toBe(false)
   })
 
   test('refuses an empty name', async ($, on) => {
