@@ -40,6 +40,7 @@ import {
   peerListText,
   pendingCueText,
   TOOL_SPECS,
+  wakeGuidanceText,
   wakeText,
 } from './text'
 
@@ -137,6 +138,8 @@ export interface TattlerState {
   readonly receivedBatches: Map<string, InboxBatch>
   /** A prompt that starts a turn for the noted batches is on its way. */
   isWakePending: boolean
+  /** Goes up with every prompt the mod starts or gives up, so that a late step of an older one stops. */
+  wakeSerial: number
   wakeTimer: Timer | undefined
   persistChain: Promise<void>
 }
@@ -178,6 +181,7 @@ export function createState(options: PluginOptions): TattlerState {
     sessionEpoch: 0,
     receivedBatches: new Map(),
     isWakePending: false,
+    wakeSerial: 0,
     wakeTimer: undefined,
     persistChain: Promise.resolve(),
   }
@@ -294,20 +298,24 @@ function takeBatch(state: TattlerState): InboxBatch | undefined {
 }
 
 /**
- * Appends a batch as a note only the model reads. Resolves the note's id, or
- * undefined when the engine or another plugin refuses it.
+ * Appends a note only the model reads. Resolves the note's id, or undefined
+ * when the engine or another plugin refuses it.
  */
-async function appendBatchNote($: EngineInterface, batch: InboxBatch): Promise<string | undefined> {
+async function appendNote($: EngineInterface, text: string, what: string): Promise<string | undefined> {
   try {
-    const stored = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: batch.text }] } })
+    const stored = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
     if (stored.deny === undefined) {
       return stored.uuid
     }
-    debug($, `the batch note was refused (${stored.deny})`)
+    debug($, `${what} was refused (${stored.deny})`)
   } catch (error) {
-    debug($, `the batch note was refused (${errorText(error)})`)
+    debug($, `${what} was refused (${errorText(error)})`)
   }
   return undefined
+}
+
+function appendBatchNote($: EngineInterface, batch: InboxBatch): Promise<string | undefined> {
+  return appendNote($, batch.text, 'the batch note')
 }
 
 /**
@@ -347,6 +355,7 @@ function clearWakePending(state: TattlerState): void {
   state.wakeTimer?.cancel()
   state.wakeTimer = undefined
   state.isWakePending = false
+  state.wakeSerial++
 }
 
 /**
@@ -374,16 +383,25 @@ export function wakeForNotes($: EngineInterface, state: TattlerState): void {
     return
   }
   state.isWakePending = true
+  const serial = ++state.wakeSerial
   const senders = state.notedBatches.flatMap((noted) => noted.batch.items.map((item) => item.message.from))
-  wake(
-    $,
-    wakeText(senders),
-    () => armWakeRetry($, state),
-    (why) => {
-      clearWakePending(state)
-      debug($, `${why}; the noted messages ride on the next turn`)
-    },
-  )
+  // The person sees the prompt, so it is one line. What the model should do
+  // with the notes is for the model only: it goes in first, as a note.
+  void appendNote($, wakeGuidanceText(senders), 'the guidance note').then(() => {
+    if (serial !== state.wakeSerial || !state.isWakePending || state.mainTurnId !== undefined || state.isStopped) {
+      // A turn started meanwhile and carries the notes, or the session changed.
+      return
+    }
+    wake(
+      $,
+      wakeText(senders),
+      () => armWakeRetry($, state),
+      (why) => {
+        clearWakePending(state)
+        debug($, `${why}; the noted messages ride on the next turn`)
+      },
+    )
+  })
 }
 
 /**

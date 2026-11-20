@@ -21,7 +21,7 @@ A frame takes three steps to become durable. The helper checks it. The helper wr
 
 What happens next depends on the main conversation.
 
-**The session is idle.** The mod appends the batch as a note that only the model reads, then submits a short prompt that starts a turn. The prompt names the senders. The person sees the prompt and not the batch, which is what the batch's `visibility="hidden"` tells the model. Several messages that arrive before the turn starts share one prompt. The batch counts as delivered when the turn starts.
+**The session is idle.** The mod appends the batch as a note that only the model reads, then submits a prompt that starts a turn. The prompt is one line that names the senders, such as `1 Tattler message from sandpiper-agent arrived.` The person sees that line and not the batch, which is what the batch's `visibility="hidden"` tells the model. What the model should do with the messages goes in a second note, because Claude Code always shows a plugin's prompt. Several messages that arrive before the turn starts share one prompt. The batch counts as delivered when the turn starts.
 
 **The session is busy.** The message waits. The mod appends one cue, which the model reads with its next tool result. The cue says that messages are pending and that `tattler_receive` returns them. One cue is sent for each period in which messages are pending.
 
@@ -98,7 +98,7 @@ The helper does not take a name that another live peer holds. It uses the defaul
 | Inbox size | No limit. | 200 waiting messages, and 48,000 characters in one delivery. |
 | Stored inbox | In the session file, for as long as the file exists. | In the plugin store. Those of the 50 newest sessions are kept. |
 | Permission prompts | None. | None by default. Set `autoApprove` to `false` to be asked. |
-| What the person sees | Nothing for a direct message. | A short prompt row or a one-line tool result that names the senders. A status row while messages are pending. |
+| What the person sees | Nothing for a direct message. | A one-line prompt row or a one-line tool result that names the senders. A status row while messages are pending. Claude Code has no hidden prompt for a plugin. |
 | Chorus rooms, room log | Included. | Not included. A Chorus frame gets a protocol error. |
 
 Everything else follows Sandpiper: how the runtime directory's base is found, the short ID and its growth on collision, the identity file's name and content, the frames and their limits, the receiver's error texts, the send error text, peer discovery, the dead-endpoint sweep, the batch format, the pending inbox states, and the one-cue rule.

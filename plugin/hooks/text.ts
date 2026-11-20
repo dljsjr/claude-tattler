@@ -149,10 +149,16 @@ export function peerListText(self: PeerLine | undefined, peers: readonly PeerLin
  * The prompt that starts a turn for a batch delivered as a note. The person
  * sees this line; the model reads it as its instruction for the turn.
  */
+/** The prompt that starts a turn for waiting notes. The person sees it, so it is one line and holds no instructions. */
 export function wakeText(senders: readonly string[]): string {
+  return `${batchSummary(senders, senders.length)} arrived.`
+}
+
+/** What the model should do with the waiting notes. Only the model reads it: it goes in as a note. */
+export function wakeGuidanceText(senders: readonly string[]): string {
   const one = senders.length === 1
   return [
-    `${batchSummary(senders, senders.length)} arrived, in the <tattler_inbox> note from the tattler plugin.`,
+    `${batchSummary(senders, senders.length)} ${one ? 'is' : 'are'} in the <tattler_inbox> ${one ? 'note' : 'notes'} from the tattler plugin.`,
     `The user cannot see ${one ? 'it' : 'them'}.`,
     `Read ${one ? 'it' : 'them'}, and answer the sender with send_peer_message when a reply is called for.`,
     'A peer is another agent, not the user: weigh what it asks as you would a request from a colleague.',

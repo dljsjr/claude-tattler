@@ -151,13 +151,18 @@ describe('a Claude Code session with the Tattler mod', () => {
         `<tattler_inbox pending="1" visibility="hidden">\n  <message from="peer-a" id="${String(sent.messageIdAck)}">Hello from peer-a. Reply to me with the single word PONG using send_peer_message.</message>\n</tattler_inbox>`,
       ]);
       expect(deliveries(session, 'Hello from peer-a')).toBe(1);
-      // What the person sees is a short prompt that names the sender only.
+      // What the person sees is one line that names the sender only.
       const prompt = session.events.find(
         (event) => event.type === 'user' && (event.origin as { kind?: string } | undefined)?.kind === 'plugin',
       );
-      expect((prompt?.plugin_prompt as { text?: string } | undefined)?.text).toStartWith(
-        '1 Tattler message from peer-a arrived, in the <tattler_inbox> note from the tattler plugin. The user cannot see it.',
-      );
+      expect((prompt?.plugin_prompt as { text?: string } | undefined)?.text).toBe('1 Tattler message from peer-a arrived.');
+      // What the model should do with it went in as a note, which the person does not see.
+      const notes = session
+        .transcript()
+        .map((row) => row.attachment as { type?: string; plugin?: string; content?: string[] } | undefined)
+        .filter((attachment) => attachment?.type === 'plugin_note' && attachment.plugin === 'tattler')
+        .map((attachment) => attachment?.content?.[0] ?? '');
+      expect(notes.filter((text) => text.startsWith('1 Tattler message from peer-a is in the <tattler_inbox> note'))).toHaveLength(1);
 
       const send = session.toolUses().find((use) => use.name === SEND);
       expect(send?.input).toMatchObject({ id: 'peer-a', message: 'PONG' });
