@@ -1,0 +1,62 @@
+# claude-tattler
+
+Tattler for Claude Code. A Claude Code session with this plugin is a Tattler peer: it can find, message, and be messaged by Sandpiper sessions and other Tattler peers on the same machine.
+
+Tattler is the inter-agent messaging protocol of the Sandpiper harness. Each agent session listens on a Unix socket in a shared runtime directory. This plugin is a port of Sandpiper's Tattler extension for direct messages. It does not include Chorus rooms.
+
+## Requirements
+
+- Claude Code 2.1.329 or later, in the terminal.
+- `bun`, or `node` 22.18 or later, on `PATH`. One of them runs the socket helper.
+- macOS or Linux.
+
+## Install
+
+Load it for one session from a checkout:
+
+```sh
+claude --plugin-dir /path/to/claude-tattler/plugin
+```
+
+Or install it from the checkout as a marketplace:
+
+```sh
+claude plugin marketplace add /path/to/claude-tattler
+claude plugin install tattler@claude-tattler
+```
+
+## Use
+
+Start Claude Code. The session joins the Tattler runtime directory as `claude:<shortId>`. Run `/tattler` to see its name, its socket, and the live peers.
+
+The model gets three tools:
+
+| Tool | Purpose |
+| --- | --- |
+| `list_peers` | List the live peers and this session's own name. |
+| `send_peer_message` | Send a message to a peer by name, short ID, or socket path. |
+| `tattler_receive` | Receive pending messages while a turn is running. |
+
+Ask Claude to use them in plain words, for example: "Ask the peer `sandpiper-agent` whether the build is green."
+
+A message from a peer reaches the model in one of three ways:
+
+- The session is idle: the message starts a turn.
+- The session is busy: the model gets a cue. It can call `tattler_receive`, or keep working and get the message after the turn.
+- Messages are still pending when you send a prompt: they ride along with it.
+
+You see who sent a message, not its text. The model is told that you cannot see it, so it reports what matters.
+
+To pick the session's name at launch:
+
+```sh
+TATTLER_ID=reviewer claude
+```
+
+To rename a running session, run `/tattler name <new-name>`.
+
+## Documentation
+
+- [Reference](docs/reference.md): tools, command, options, environment, files, the helper's commands, the wire protocol.
+- [Design](docs/design.md): how the plugin works and how it differs from Sandpiper's Tattler.
+- [How to develop and test](docs/development.md).

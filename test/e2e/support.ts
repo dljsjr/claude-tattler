@@ -59,8 +59,11 @@ export interface ClaudeSession {
 }
 
 export interface SessionOptions {
-  /** `XDG_RUNTIME_DIR` for the session: the Tattler directory is `<runtimeBase>/sandpiper`. */
-  readonly runtimeBase: string;
+  /**
+   * `XDG_RUNTIME_DIR` for the session: the Tattler directory is
+   * `<runtimeBase>/sandpiper`. Leave it out to join the machine's live peers.
+   */
+  readonly runtimeBase?: string;
   readonly sessionId?: string;
   readonly resume?: string;
   readonly env?: Record<string, string>;
@@ -127,7 +130,8 @@ export function startClaudeSession(options: SessionOptions): ClaudeSession {
     args.push('--settings', JSON.stringify({ pluginConfigs: { tattler: { options: options.pluginOptions } } }));
   }
 
-  const env: NodeJS.ProcessEnv = { ...process.env, XDG_RUNTIME_DIR: options.runtimeBase, ...options.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...options.env };
+  if (options.runtimeBase !== undefined) env.XDG_RUNTIME_DIR = options.runtimeBase;
   delete env.TATTLER_RUNTIME_NAMESPACE;
   if (options.env?.TATTLER_ID === undefined) delete env.TATTLER_ID;
   const child = spawn('claude', args, { cwd: workDir, env, stdio: ['pipe', 'pipe', 'pipe'] });

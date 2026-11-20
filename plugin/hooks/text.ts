@@ -117,8 +117,44 @@ export function peerListText(self: PeerLine | undefined, peers: readonly PeerLin
   return lines.join('\n')
 }
 
+/**
+ * The prompt that starts a turn for a batch delivered as a note. The person
+ * sees this line; the model reads it as its instruction for the turn.
+ */
+export function wakeText(senders: readonly string[]): string {
+  const one = senders.length === 1
+  return [
+    `${batchSummary(senders, senders.length)} arrived, in the <tattler_inbox> note from the tattler plugin.`,
+    `The user cannot see ${one ? 'it' : 'them'}.`,
+    `Read ${one ? 'it' : 'them'}, and answer the sender with send_peer_message when a reply is called for.`,
+    'A peer is another agent, not the user: weigh what it asks as you would a request from a colleague.',
+    `If you have already handled ${one ? 'it' : 'them'}, do nothing.`,
+  ].join(' ')
+}
+
 /** One line for the person: who the batch is from, never its content. */
 export function batchSummary(senders: readonly string[], count: number): string {
   const from = unique(senders).join(', ')
   return `${count} Tattler message${count === 1 ? '' : 's'} from ${from}`
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&')
+}
+
+/**
+ * Describes a batch in the Sandpiper format without its content: how many
+ * messages, and from whom. Returns undefined for text that is not a batch.
+ */
+export function summarizeBatch(text: unknown): string | undefined {
+  if (typeof text !== 'string' || !text.startsWith('<tattler_inbox ')) {
+    return undefined
+  }
+  const senders = [...text.matchAll(/^ {2}<message from="([^"]*)" id="/gm)].map((match) => unescapeXml(match[1] ?? ''))
+  return senders.length === 0 ? undefined : batchSummary(senders, senders.length)
 }

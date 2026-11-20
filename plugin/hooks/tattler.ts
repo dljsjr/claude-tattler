@@ -37,6 +37,7 @@ import {
   peerListText,
   pendingCueText,
   TOOL_SPECS,
+  wakeText,
 } from './text'
 
 export const STARTUP_WAIT_MS = 3_000
@@ -93,6 +94,8 @@ export interface TattlerState {
   /** The main conversation's running turn. Undefined while it is idle. */
   mainTurnId: string | undefined
   isCueSent: boolean
+  /** Batches handed to the engine as notes, not yet carried by a turn. */
+  readonly notedBatches: InboxBatch[]
   persistChain: Promise<void>
 }
 
@@ -125,6 +128,7 @@ export function createState(options: PluginOptions): TattlerState {
     carriedName: undefined,
     mainTurnId: undefined,
     isCueSent: false,
+    notedBatches: [],
     persistChain: Promise.resolve(),
   }
 }
@@ -141,16 +145,20 @@ export function debug($: EngineInterface, text: string): void {
   $.ui.log(`tattler: ${text}`, { to: 'debug' })
 }
 
+/**
+ * The status row shows only what needs attention: messages waiting, or a
+ * helper that is down. The engine leads the row with the plugin's name.
+ */
 export function updateStatus($: EngineInterface, state: TattlerState): void {
   if (!state.settings.showStatus) {
     return
   }
   if (!state.identity) {
-    $.ui.status(state.lastError === undefined ? undefined : 'tattler: offline (run /tattler)')
+    $.ui.status(state.lastError === undefined ? undefined : 'offline (run /tattler)')
     return
   }
   const waiting = state.inbox.counts().total
-  $.ui.status(`tattler: ${state.identity.name}${waiting > 0 ? ` · ${waiting} pending` : ''}`)
+  $.ui.status(waiting > 0 ? `${waiting} pending for ${state.identity.name}` : undefined)
 }
 
 /** Stores the inbox after every change, so a restart or a resume loses nothing. */
@@ -197,7 +205,34 @@ function deliverBatch($: EngineInterface, state: TattlerState, batch: InboxBatch
   afterInboxChange($, state)
 }
 
-/** Starts a turn that carries every pending message. Does nothing while a turn runs. */
+/** Starts a turn of the plugin's own. `onDropped` runs when the engine or a hook refuses the prompt. */
+function wake($: EngineInterface, text: string, onEntered: () => void, onDropped: (why: string) => void): void {
+  // Not awaited: the call settles only when the turn starts.
+  $.prompt.submit({ text }).then(
+    (entered) => (entered.drop === undefined ? onEntered() : onDropped(`the prompt was dropped (${entered.drop})`)),
+    (error: unknown) => onDropped(`the prompt was refused (${errorText(error)})`),
+  )
+}
+
+/** The plain way to deliver a batch: the batch is the prompt, so the person sees it. */
+function wakeWithBatch($: EngineInterface, state: TattlerState, batch: InboxBatch): void {
+  wake(
+    $,
+    batch.text,
+    () => deliverBatch($, state, batch),
+    (why) => releaseBatch($, state, batch, why),
+  )
+}
+
+/**
+ * Delivers every pending message to an idle session and starts a turn for
+ * them. Does nothing while a turn runs.
+ *
+ * The batch goes in as a note only the model reads, which is what its
+ * `visibility="hidden"` says. The engine holds the note for the next turn, so
+ * a short prompt, which the person does see, is enough to start one. The
+ * batch counts as delivered when a turn starts (see `confirmNotedBatches`).
+ */
 export function flushWhenIdle($: EngineInterface, state: TattlerState): void {
   if (state.mainTurnId !== undefined) {
     return
@@ -207,17 +242,33 @@ export function flushWhenIdle($: EngineInterface, state: TattlerState): void {
     return
   }
   state.inbox.markBatchHandedToTurn(batch.batchId)
-  // Not awaited: the call settles only when the turn starts.
-  $.prompt.submit({ text: batch.text }).then(
-    (entered) => {
-      if (entered.drop === undefined) {
-        deliverBatch($, state, batch)
-      } else {
-        releaseBatch($, state, batch, `the prompt was dropped (${entered.drop})`)
+  $.session.append({ message: { type: 'user', content: [{ type: 'text', text: batch.text }] } }).then(
+    (stored) => {
+      if (stored.deny !== undefined) {
+        debug($, `the batch note was refused (${stored.deny}); sending the batch as a prompt`)
+        wakeWithBatch($, state, batch)
+        return
       }
+      state.notedBatches.push(batch)
+      wake(
+        $,
+        wakeText(batch.items.map((item) => item.message.from)),
+        () => {},
+        (why) => debug($, `${why}; batch ${batch.batchId} rides on the next turn`),
+      )
     },
-    (error: unknown) => releaseBatch($, state, batch, `the prompt was refused (${errorText(error)})`),
+    (error: unknown) => {
+      debug($, `the batch note was refused (${errorText(error)}); sending the batch as a prompt`)
+      wakeWithBatch($, state, batch)
+    },
   )
+}
+
+/** A turn of the main conversation started: it carries every note appended before it. */
+export function confirmNotedBatches($: EngineInterface, state: TattlerState): void {
+  for (const batch of state.notedBatches.splice(0)) {
+    deliverBatch($, state, batch)
+  }
 }
 
 /** Tells the busy model, once, that messages are waiting. */
@@ -307,6 +358,7 @@ async function runHelper($: EngineInterface, state: TattlerState, mine: number, 
   try {
     if (state.inboxSessionId !== sessionId) {
       state.inbox.restore(await $.store.get(inboxKey(sessionId)))
+      state.notedBatches.length = 0
       state.inboxSessionId = sessionId
       state.isCueSent = false
     }
@@ -487,6 +539,7 @@ export function endSession($: EngineInterface, state: TattlerState, reason: stri
   if (reason === 'clear' || reason === 'resume') {
     // The old session keeps its stored inbox. The new one starts with its own.
     state.inbox.clear()
+    state.notedBatches.length = 0
     state.inboxSessionId = undefined
     state.isCueSent = false
     state.mainTurnId = undefined

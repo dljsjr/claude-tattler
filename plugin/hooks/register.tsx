@@ -3,6 +3,7 @@
 
 import type { Register } from 'claude-code'
 import {
+  confirmNotedBatches,
   createState,
   endSession,
   ensureHelper,
@@ -16,6 +17,7 @@ import {
   takeBatchForPrompt,
   tattlerCommand,
 } from './tattler'
+import { summarizeBatch } from './text'
 
 export const register: Register = (on, options) => {
   const state = createState(options)
@@ -52,6 +54,7 @@ export const register: Register = (on, options) => {
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) {
       state.mainTurnId = e.turnId
+      confirmNotedBatches($, state)
       if (isHelperWanted(state)) {
         void ensureHelper($, state, 'turn start')
       }
@@ -131,6 +134,26 @@ export const register: Register = (on, options) => {
       },
     )
   }
+
+  // -------------------------------------------------------------------------
+  // Display
+  // -------------------------------------------------------------------------
+
+  // Sandpiper keeps peer messages out of the person's view; the envelope says
+  // so (`visibility="hidden"`). This row says that a batch arrived and from
+  // whom, and leaves its content to the expanded transcript.
+  on('ui.render', { component: 'ToolResult', props: { tool: 'mcp__tattler__tattler_receive' } }, ($, e, next) => {
+    const summary = e.props.isErrored ? undefined : summarizeBatch(e.props.output)
+    if (e.props.isExpanded === true || summary === undefined) {
+      return next(e)
+    }
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box>
+        <Text dimColor>⎿ ✉ {summary} · hidden (ctrl+o shows it)</Text>
+      </Box>
+    )
+  })
 
   // -------------------------------------------------------------------------
   // /tattler

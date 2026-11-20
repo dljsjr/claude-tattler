@@ -3,4 +3,3 @@ node_modules/
 .DS_Store
 plugin/.claude-plugin/types/
 .mise.local.toml
-.types/

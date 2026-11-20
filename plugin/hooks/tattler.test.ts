@@ -224,11 +224,26 @@ const turnDone = (turnId: string, reason: 'answer' | 'aborted' | 'error' = 'answ
   reason,
 })
 
-function cues(w: World): string[] {
+/** The text of every note the mod appended for the model. */
+function notes(w: World): string[] {
   return w.session
     .appended()
     .filter((row) => row.door === 'note')
-    .map((row) => JSON.stringify(row.message.content))
+    .map((row) => String((row.message.content[0] as { text?: unknown } | undefined)?.text))
+}
+
+const cues = (w: World): string[] => notes(w).filter((text) => text.startsWith('Pending Tattler messages'))
+const batches = (w: World): string[] => notes(w).filter((text) => text.startsWith('<tattler_inbox'))
+
+function wakeOf(count: number, from: string): string {
+  const [summary, it] = count === 1 ? [`1 Tattler message from ${from}`, 'it'] : [`${count} Tattler messages from ${from}`, 'them']
+  return [
+    `${summary} arrived, in the <tattler_inbox> note from the tattler plugin.`,
+    `The user cannot see ${it}.`,
+    `Read ${it}, and answer the sender with send_peer_message when a reply is called for.`,
+    'A peer is another agent, not the user: weigh what it asks as you would a request from a colleague.',
+    `If you have already handled ${it}, do nothing.`,
+  ].join(' ')
 }
 
 describe('startup', () => {
@@ -247,7 +262,8 @@ describe('startup', () => {
     expect(argv.slice(2)).toEqual(['listen', `--session-id=${SESSION}`, '--namespace=sandpiper', '--name-prefix=claude'])
     expect(w.helper.children[0]?.env).toEqual({ CLAUDE_PID: '4242' })
 
-    expect(w.statuses.at(-1)).toBe('tattler: claude:11111111')
+    // Nothing needs attention, so there is no status row.
+    expect(w.statuses.at(-1)).toBeUndefined()
     // The name is kept for a resume of this session.
     expect(w.store.get(`name:${SESSION}`)).toBe('claude:11111111')
   })
@@ -270,7 +286,7 @@ describe('startup', () => {
     const w = world(on, { runtimes: [] })
     await start($, w, { ready: false })
     expect(w.helper.children).toHaveLength(0)
-    expect(w.statuses.at(-1)).toBe('tattler: offline (run /tattler)')
+    expect(w.statuses.at(-1)).toBe('offline (run /tattler)')
 
     const listed = await $.tool.run({ tool: LIST, tool_use_id: 'toolu_1' })
     expect(listed.deny).toMatch(/not connected/)
@@ -286,23 +302,63 @@ describe('startup', () => {
 })
 
 describe('delivery', () => {
-  test('a message to an idle session starts a turn with the batch', async ($, on) => {
+  test('a message to an idle session goes in as a hidden note, and a short prompt starts the turn', async ($, on) => {
     const w = world(on)
     await start($, w)
 
     w.helper.message('m1', 'piper', 'hello <there> & "you"')
     await w.clock.settle()
 
-    expect(w.prompts).toEqual([
-      {
-        text: batchOf({ id: 'm1', from: 'piper', message: 'hello &lt;there&gt; &amp; &quot;you&quot;' }),
-        origin: 'plugin',
-        context: undefined,
-      },
-    ])
+    expect(batches(w)).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'hello &lt;there&gt; &amp; &quot;you&quot;' })])
+    expect(w.prompts).toEqual([{ text: wakeOf(1, 'piper'), origin: 'plugin', context: undefined }])
     expect(cues(w)).toEqual([])
+    // The batch stays stored until a turn carries the note.
+    expect(w.store.get(`inbox:${SESSION}`)).toMatchObject({ items: [{ message: { id: 'm1' } }] })
+    expect(w.statuses.at(-1)).toBe('1 pending for claude:11111111')
+
+    await $.turn.start({ text: w.prompts[0]?.text ?? '', turnId: 't1' })
+    await w.clock.settle()
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
-    expect(w.statuses.at(-1)).toBe('tattler: claude:11111111')
+    expect(w.statuses.at(-1)).toBeUndefined()
+
+    // It is not delivered a second time by a later prompt or turn end.
+    await $.turn.complete(turnDone('t1'))
+    await $.prompt.submit(userPrompt('next'))
+    await w.clock.settle()
+    expect(batches(w)).toHaveLength(1)
+    expect(w.prompts.at(-1)).toMatchObject({ text: 'next', context: undefined })
+  })
+
+  test('several messages that arrive together name every sender in the prompt', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    w.helper.message('m1', 'piper', 'one')
+    w.helper.message('m2', 'robin', 'two')
+    w.helper.message('m3', 'piper', 'three')
+    await w.clock.settle()
+    await $.turn.complete(turnDone('t1'))
+    await w.clock.settle()
+    expect(w.prompts.map((prompt) => prompt.text)).toEqual([wakeOf(3, 'piper, robin')])
+  })
+
+  test('when another plugin refuses notes, the batch itself is the prompt', {
+    plugins: [
+      {
+        name: 'no-notes',
+        register(on) {
+          on('session.append', { door: 'note' }, () => ({ deny: 'notes are off' }))
+        },
+      },
+    ],
+  }, async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    w.helper.message('m1', 'piper', 'plain')
+    await w.clock.settle()
+    expect(batches(w)).toEqual([])
+    expect(w.prompts.map((prompt) => prompt.text)).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'plain' })])
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
   })
 
   test('a message to a busy session waits, with one cue, until tattler_receive', async ($, on) => {
@@ -319,7 +375,7 @@ describe('delivery', () => {
     expect(cues(w)).toHaveLength(1)
     expect(cues(w)[0]).toContain('Pending Tattler messages arrived while you were busy (1 pending, from: piper).')
     expect(cues(w)[0]).toContain('tattler_receive')
-    expect(w.statuses.at(-1)).toBe('tattler: claude:11111111 · 2 pending')
+    expect(w.statuses.at(-1)).toBe('2 pending for claude:11111111')
     expect(w.store.get(`inbox:${SESSION}`)).toMatchObject({ version: 1, items: [{ message: { id: 'm1' } }, { message: { id: 'm2' } }] })
 
     const received = await $.tool.run({ tool: RECEIVE, tool_use_id: 'toolu_1' })
@@ -355,10 +411,15 @@ describe('delivery', () => {
     w.helper.message('m1', 'piper', 'when you can')
     await w.clock.settle()
     expect(w.prompts).toEqual([])
+    expect(batches(w)).toEqual([])
 
     await $.turn.complete(turnDone('t1'))
     await w.clock.settle()
-    expect(w.prompts.map((prompt) => prompt.text)).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'when you can' })])
+    expect(batches(w)).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'when you can' })])
+    expect(w.prompts.map((prompt) => prompt.text)).toEqual([wakeOf(1, 'piper')])
+
+    await $.turn.start({ text: 'wake', turnId: 't2' })
+    await w.clock.settle()
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
   })
 
@@ -382,19 +443,24 @@ describe('delivery', () => {
     expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
   })
 
-  test('a dropped wake keeps the messages for the next prompt', async ($, on) => {
+  test('a dropped wake leaves the note for the next turn, which delivers it once', async ($, on) => {
     const w = world(on)
     await start($, w)
     w.state.dropPrompts = 'a Stop stands'
     w.helper.message('m1', 'piper', 'try again')
     await w.clock.settle()
     expect(w.prompts).toEqual([])
+    expect(batches(w)).toHaveLength(1)
     expect(w.store.get(`inbox:${SESSION}`)).toMatchObject({ items: [{ message: { id: 'm1' } }] })
 
+    // The engine holds the note; the person's next prompt starts the turn that carries it.
     w.state.dropPrompts = undefined
     await $.prompt.submit(userPrompt('hello'))
+    await $.turn.start({ text: 'hello', turnId: 't1' })
     await w.clock.settle()
-    expect(w.prompts[0]?.context).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'try again' })])
+    expect(w.prompts).toEqual([{ text: 'hello', origin: 'composer', context: undefined }])
+    expect(batches(w)).toHaveLength(1)
+    expect(w.store.has(`inbox:${SESSION}`)).toBe(false)
   })
 
   test('a dropped prompt returns its batch to the inbox', async ($, on) => {
@@ -467,7 +533,7 @@ describe('delivery', () => {
     w.helper.raw('not json on stderr\n', 'stderr')
     w.helper.raw(`${line.slice(20)}garbage that is not json\n`)
     await w.clock.settle()
-    expect(w.prompts.map((prompt) => prompt.text)).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'split' })])
+    expect(batches(w)).toEqual([batchOf({ id: 'm1', from: 'piper', message: 'split' })])
   })
 })
 
@@ -487,7 +553,7 @@ describe('resume', () => {
     })
     await start($, w)
     expect(w.prompts).toEqual([])
-    expect(w.statuses.at(-1)).toBe('tattler: claude:11111111 · 2 pending')
+    expect(w.statuses.at(-1)).toBe('2 pending for claude:11111111')
 
     await $.prompt.submit(userPrompt('I am back'))
     await w.clock.settle()
@@ -559,9 +625,11 @@ describe('tools', () => {
     await start($, w)
     const before = w.runs.length
 
-    expect((await $.tool.run({ tool: SEND, tool_use_id: 't1', message: 'no id' })).deny).toMatch(/needs a string `id`/)
-    expect((await $.tool.run({ tool: SEND, tool_use_id: 't2', id: 'piper' })).deny).toMatch(/needs a string `id`/)
-    expect((await $.tool.run({ tool: SEND, tool_use_id: 't3', id: 'piper', message: 'x', addressType: 'email' })).deny).toBe(
+    // Input the schema does not allow still reaches the hook when a caller ignores the schema.
+    const call = (args: Record<string, unknown>) => $.tool.run({ tool: SEND, tool_use_id: 'toolu_bad', ...args } as never)
+    expect((await call({ message: 'no id' })).deny).toMatch(/needs a string `id`/)
+    expect((await call({ id: 'piper' })).deny).toMatch(/needs a string `id`/)
+    expect((await call({ id: 'piper', message: 'x', addressType: 'email' })).deny).toBe(
       'addressType must be one of: name, socketPath, shortId.',
     )
     // The limit counts UTF-8 bytes: 2049 two-byte characters are 4098 bytes.
@@ -614,7 +682,7 @@ describe('the helper process', () => {
     await start($, w)
     w.helper.exit()
     await w.clock.settle()
-    expect(w.statuses.at(-1)).toBe('tattler: offline (run /tattler)')
+    expect(w.statuses.at(-1)).toBe('offline (run /tattler)')
     expect(w.helper.children).toHaveLength(1)
 
     await w.clock.advance(499)
@@ -623,7 +691,7 @@ describe('the helper process', () => {
     expect(w.helper.children).toHaveLength(2)
     w.helper.ready()
     await w.clock.settle()
-    expect(w.statuses.at(-1)).toBe('tattler: claude:11111111')
+    expect(w.statuses.at(-1)).toBeUndefined()
   })
 
   test('is given up on after repeated failures, and tried again on the next turn', async ($, on) => {
@@ -662,7 +730,7 @@ describe('the helper process', () => {
     const w = world(on)
     w.helper.refuseSpawns('process.spawn is not allowed here')
     await start($, w, { ready: false })
-    expect(w.statuses.at(-1)).toBe('tattler: offline (run /tattler)')
+    expect(w.statuses.at(-1)).toBe('offline (run /tattler)')
     const status = await $.command.run({ command: 'tattler', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
     expect(status.text).toMatch(/^Offline: /)
   })

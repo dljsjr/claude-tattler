@@ -25,13 +25,29 @@ const SEND = 'mcp__tattler__send_peer_message';
 const RECEIVE = 'mcp__tattler__tattler_receive';
 const LIST = 'mcp__tattler__list_peers';
 
-/** How many times the model was shown a Tattler batch holding `needle`. */
+/**
+ * How many times the model was given a Tattler batch holding `needle`: as a
+ * note, as a tool result, or as context on a prompt. Counted in the session's
+ * transcript, which is what the model is sent.
+ */
 function deliveries(session: ClaudeSession, needle: string): number {
-  const prompts = session.events.filter(
-    (event) =>
-      event.type === 'user' && JSON.stringify(event.message).includes('<tattler_inbox') && JSON.stringify(event.message).includes(needle),
-  ).length;
-  return prompts;
+  return session
+    .transcript()
+    .filter((row) => row.type !== 'api-request-blob')
+    // A note appended while idle is stored once as a held copy, which is not sent.
+    .filter((row) => (row.attachment as { heldContent?: unknown } | undefined)?.heldContent === undefined)
+    .map((row) => JSON.stringify(row))
+    .filter((row) => row.includes('<tattler_inbox pending=') && row.includes(needle)).length;
+}
+
+/** The batches the mod handed over as notes only the model reads. */
+function batchNotes(session: ClaudeSession): string[] {
+  return session
+    .transcript()
+    .map((row) => row.attachment as { type?: string; plugin?: string; content?: string[] } | undefined)
+    .filter((attachment) => attachment?.type === 'plugin_note' && attachment.plugin === 'tattler')
+    .map((attachment) => attachment?.content?.[0] ?? '')
+    .filter((text) => text.startsWith('<tattler_inbox'));
 }
 
 async function ready(session: ClaudeSession): Promise<void> {
@@ -86,13 +102,17 @@ describe('a Claude Code session with the Tattler mod', () => {
       expect(peer.messages()[0]).toMatchObject({ from: me.name, message: 'PONG' });
       await session.waitForResults(2);
 
-      // The batch arrived once, as a plugin prompt in the Sandpiper format.
+      // The batch arrived once, in the Sandpiper format, as a note the person does not see.
+      expect(batchNotes(session)).toEqual([
+        `<tattler_inbox pending="1" visibility="hidden">\n  <message from="peer-a" id="${String(sent.messageIdAck)}">Hello from peer-a. Reply to me with the single word PONG using send_peer_message.</message>\n</tattler_inbox>`,
+      ]);
       expect(deliveries(session, 'Hello from peer-a')).toBe(1);
+      // What the person sees is a short prompt that names the sender only.
       const prompt = session.events.find(
         (event) => event.type === 'user' && (event.origin as { kind?: string } | undefined)?.kind === 'plugin',
       );
-      expect(JSON.stringify(prompt?.message)).toContain(
-        `<tattler_inbox pending=\\"1\\" visibility=\\"hidden\\">\\n  <message from=\\"peer-a\\" id=\\"${String(sent.messageIdAck)}\\">`,
+      expect((prompt?.plugin_prompt as { text?: string } | undefined)?.text).toStartWith(
+        '1 Tattler message from peer-a arrived, in the <tattler_inbox> note from the tattler plugin. The user cannot see it.',
       );
 
       const send = session.toolUses().find((use) => use.name === SEND);
@@ -221,6 +241,48 @@ describe('a Claude Code session with the Tattler mod', () => {
         async () => (await listPeersIn(base)).some((peer) => peer.name === `cc:${prefixed.sessionId.split('-')[0]}`),
         20_000,
         'the prefixed peer name',
+      );
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    '/tattler renames the peer, and /clear moves it to the new session under the same name',
+    async () => {
+      const base = tempRuntimeBase();
+      const session = startClaudeSession({ runtimeBase: base });
+      await ready(session);
+      const first = await waitForSessionPeer(base);
+      expect(first.name).toBe(`claude:${first.shortId}`);
+
+      session.send('/tattler name code reviewer');
+      const renamed = await waitFor(
+        async () => (await listPeersIn(base)).find((peer) => peer.name === 'code reviewer'),
+        20_000,
+        'the renamed peer',
+      );
+      expect(renamed.shortId).toBe(first.shortId);
+      // The old identity file went with the old helper.
+      expect(existsSync(join(tattlerDir(base), `claude${first.shortId}.id`))).toBe(false);
+      expect((await listPeersIn(base)).length).toBe(1);
+
+      session.send('/clear');
+      const moved = await waitFor(
+        async () => (await listPeersIn(base)).find((peer) => peer.shortId !== first.shortId),
+        20_000,
+        'the peer of the new session',
+      );
+      expect(moved.name).toBe('code reviewer');
+      expect(existsSync(first.socketPath)).toBe(false);
+      expect((await listPeersIn(base)).length).toBe(1);
+
+      // The new session still has its tools.
+      session.send('Call list_peers once, then reply with the single word done.');
+      await waitFor(() => session.toolUses().some((use) => use.name === LIST), 120_000, 'list_peers after /clear');
+      const list = session.toolUses().find((use) => use.name === LIST);
+      await waitFor(() => session.toolResults().some((toolResult) => toolResult.id === list?.id), 30_000, 'its result');
+      expect(session.toolResults().find((toolResult) => toolResult.id === list?.id)?.text).toStartWith(
+        `This session: code reviewer         [shortId: ${moved.shortId}]`,
       );
     },
     TEST_TIMEOUT_MS,
