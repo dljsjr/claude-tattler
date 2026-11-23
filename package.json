@@ -12,7 +12,7 @@
     "test:e2e": "bun test test/e2e --timeout 300000",
     "typecheck": "bun run typecheck:helper && bun run typecheck:mod",
     "typecheck:helper": "tsc -p tsconfig.helper.json",
-    "typecheck:mod": "tsc -p tsconfig.mod.json",
+    "typecheck:mod": "test -f plugin/.claude-plugin/types/claude-code/index.d.ts || { echo 'The type declarations of the mod are missing. Run this once, then try again: claude --plugin-dir \"$PWD/plugin\" (see docs/development.md)' >&2; exit 1; } && tsc -p tsconfig.mod.json",
     "validate": "claude plugin validate plugin",
     "check": "bun run typecheck && bun run validate && bun run test"
   },

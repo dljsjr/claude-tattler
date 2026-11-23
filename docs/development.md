@@ -6,11 +6,13 @@
 bun install
 ```
 
-The mod is type-checked against the declarations that Claude Code writes into `plugin/.claude-plugin/types/`. They are written the first time the plugin is loaded in an interactive session:
+The mod is type-checked against the declarations that Claude Code writes into `plugin/.claude-plugin/types/`. They belong to the installed Claude Code build, so they are not in the repository. Claude Code writes them when it loads the plugin in an interactive session, and only then:
 
 ```sh
 claude --plugin-dir "$PWD/plugin"
 ```
+
+Until you have done that once, `bun run typecheck:mod` stops and says so. The plugin's validation, the helper's specs and the mod's tests do not need the declarations.
 
 Leave that session open while you edit. Claude Code reloads the plugin when a file in `plugin/` changes.
 
