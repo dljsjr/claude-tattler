@@ -22,7 +22,7 @@ import {
 
 afterEach(runCleanups);
 
-const SANDPIPER_DIR = process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/sandpiper-ai');
+const SANDPIPER_DIR = process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/@sandpiper/projects/sandpiper-ai');
 const TATTLER_DIR = join(SANDPIPER_DIR, 'extensions/tattler');
 const available = existsSync(join(TATTLER_DIR, 'tattler-ipc.ts')) && existsSync(join(SANDPIPER_DIR, 'node_modules/uuid'));
 

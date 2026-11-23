@@ -14,7 +14,7 @@ import { onCleanup, RUNTIMES, runCleanups, runCli, sleep, startListener, waitFor
 
 afterEach(runCleanups);
 
-const SANDPIPER_DIR = process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/sandpiper-ai');
+const SANDPIPER_DIR = process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/@sandpiper/projects/sandpiper-ai');
 const FIXTURE = resolve(import.meta.dirname, 'fixtures/sandpiper-session.ts');
 const NAMESPACE = 'tt-ns';
 const available =

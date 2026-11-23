@@ -122,7 +122,7 @@ for (const runtime of RUNTIMES) {
   });
 }
 
-const SANDPIPER_DIR = process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/sandpiper-ai');
+const SANDPIPER_DIR = process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/@sandpiper/projects/sandpiper-ai');
 const SANDPIPER_IDENTITY = join(SANDPIPER_DIR, 'extensions/tattler/tattler-identity.ts');
 const sandpiperHasSweep =
   existsSync(SANDPIPER_IDENTITY) && existsSync(join(SANDPIPER_DIR, 'node_modules/uuid'));

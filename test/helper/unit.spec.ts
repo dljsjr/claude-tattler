@@ -232,7 +232,7 @@ describe('sanitizeFilename', () => {
   });
 
   const sandpiperSanitize = join(
-    process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/sandpiper-ai'),
+    process.env.SANDPIPER_AI_DIR ?? join(homedir(), 'git/@sandpiper/projects/sandpiper-ai'),
     'node_modules/sanitize-filename/index.js',
   );
 
