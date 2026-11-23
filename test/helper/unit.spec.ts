@@ -207,7 +207,7 @@ describe('sanitizeFilename', () => {
   const cases = [
     'session:01a1f61d',
     'claude:bd773885',
-    'claude-tattler-helper',
+    'sandpiper-agent',
     'a/b\\c?d<e>f:g*h|i"j',
     'trailing dots...',
     'trailing spaces   ',

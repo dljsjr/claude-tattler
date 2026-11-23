@@ -8,7 +8,11 @@
 
 import { runCleanups, sleep, startClaudeSession, waitFor } from './support.ts';
 
-const peerName = process.argv[2] ?? 'claude-tattler-helper';
+const peerName = process.argv[2];
+if (!peerName) {
+  console.error('usage: bun test/e2e/live-sandpiper.ts <peer-name>');
+  process.exit(2);
+}
 const session = startClaudeSession({});
 try {
   session.send(

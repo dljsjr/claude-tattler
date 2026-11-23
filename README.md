@@ -1,8 +1,10 @@
 # claude-tattler
 
+<img src="plugin/.claude-plugin/icon.png" alt="" width="96" align="right">
+
 Tattler for Claude Code. A Claude Code session with this plugin is a Tattler peer: it can find, message, and be messaged by Sandpiper sessions and other Tattler peers on the same machine.
 
-Tattler is the inter-agent messaging protocol of the Sandpiper harness. Each agent session listens on a Unix socket in a shared runtime directory. This plugin is a port of Sandpiper's Tattler extension for direct messages. It does not include Chorus rooms.
+Tattler is the inter-agent messaging protocol of the [Sandpiper](https://github.com/dljsjr/sandpiper-ai) harness. Each agent session listens on a Unix socket in a shared runtime directory. This plugin is a port of Sandpiper's Tattler extension for direct messages. It does not include Chorus rooms.
 
 ## Requirements
 
@@ -12,17 +14,15 @@ Tattler is the inter-agent messaging protocol of the Sandpiper harness. Each age
 
 ## Install
 
-Load it for one session from a checkout:
+```sh
+claude plugin marketplace add dljsjr/claude-tattler
+claude plugin install tattler@claude-tattler
+```
+
+To install from a checkout instead, give `marketplace add` the path of the checkout. To load the plugin for one session only:
 
 ```sh
 claude --plugin-dir /path/to/claude-tattler/plugin
-```
-
-Or install it from the checkout as a marketplace:
-
-```sh
-claude plugin marketplace add /path/to/claude-tattler
-claude plugin install tattler@claude-tattler
 ```
 
 ## Use
@@ -61,6 +61,10 @@ To rename a running session, run `/tattler name <new-name>`. A name that another
 - [Design](docs/design.md): how the plugin works and how it differs from Sandpiper's Tattler.
 - [How to develop and test](docs/development.md).
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)

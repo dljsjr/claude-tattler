@@ -60,6 +60,7 @@ This starts a Claude Code session in the machine's real Tattler directory, has i
 | `plugin/hooks/tattler.test.ts` | The mod's tests. |
 | `test/helper/` | The helper's specs. |
 | `test/e2e/` | End-to-end specs and the live interop script. |
+| `assets/icon.svg` | The source of the plugin's icon, `plugin/.claude-plugin/icon.png` (1024 px). |
 
 ## Rules the engine enforces on the mod
 
