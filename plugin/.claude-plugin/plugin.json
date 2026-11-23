@@ -4,6 +4,9 @@
   "description": "Tattler inter-agent messaging: talk to Sandpiper and other Tattler peers on this machine over Unix sockets",
   "author": { "name": "Doug Stephen", "email": "dljs.jr@dougstephenjr.com" },
   "license": "MIT",
+  "homepage": "https://github.com/dljsjr/claude-tattler",
+  "repository": "https://github.com/dljsjr/claude-tattler",
+  "keywords": ["tattler", "sandpiper", "agents", "messaging"],
   "userConfig": {
     "namePrefix": {
       "type": "string",

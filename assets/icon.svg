@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- A tattler: a grey shorebird that calls out when something comes near. -->
+  <rect width="1024" height="1024" fill="#16323d"/>
+  <rect y="800" width="1024" height="224" fill="#1f4553"/>
+  <g transform="translate(24 -12)">
+    <!-- call marks -->
+    <g fill="none" stroke="#f2b84b" stroke-width="30" stroke-linecap="round">
+      <path d="M 820 372 A 70 70 0 0 1 820 472"/>
+      <path d="M 872 318 A 146 146 0 0 1 872 526"/>
+    </g>
+    <!-- legs -->
+    <g fill="none" stroke="#f2b84b" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 420 650 L 404 812 L 458 812"/>
+      <path d="M 510 650 L 548 812 L 604 812"/>
+    </g>
+    <!-- tail and body -->
+    <path d="M 150 560 L 330 470 C 420 400 560 420 610 500 C 650 570 600 660 480 668 C 390 674 300 640 150 560 Z" fill="#dfe7ea"/>
+    <!-- neck and head -->
+    <path d="M 520 520 C 540 430 560 380 610 350 C 680 330 720 380 700 430 C 690 470 640 480 620 540 Z" fill="#dfe7ea"/>
+    <!-- wing -->
+    <path d="M 250 548 C 340 470 470 470 540 530 C 470 600 350 610 250 548 Z" fill="#a9b8be"/>
+    <!-- bill -->
+    <path d="M 690 396 L 800 418 L 692 432 Z" fill="#f2b84b"/>
+    <!-- eye -->
+    <circle cx="652" cy="396" r="16" fill="#16323d"/>
+  </g>
+</svg>
