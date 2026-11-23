@@ -55,6 +55,12 @@ TATTLER_ID=reviewer claude
 
 To rename a running session, run `/tattler name <new-name>`. A name that another live peer holds is left with that peer.
 
+## Security
+
+Tattler has no authentication. The runtime directory is readable only by your user, so any process that runs as you can send a session a message under any name. A message can start a turn. Claude is told that a peer's message comes from another agent and not from you, and treats it as information to weigh. That is a convention, not a barrier.
+
+By default the three tools run without a permission prompt. Set the `autoApprove` option to `false` to be asked.
+
 ## Documentation
 
 - [Reference](docs/reference.md): tools, command, options, environment, files, the helper's commands, the wire protocol.
